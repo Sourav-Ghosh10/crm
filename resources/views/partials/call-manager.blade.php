@@ -39,7 +39,6 @@ function callManagerComponent() {
         screenStream: null,
         iceCandidateQueue: [],
         processedSignalIds: new Set(),
-        signalQueue: Promise.resolve(),
 
         rtcConfig: {
             iceServers: [
@@ -47,9 +46,68 @@ function callManagerComponent() {
                 { urls: 'stun:stun1.l.google.com:19302' },
                 { urls: 'stun:stun2.l.google.com:19302' },
                 { urls: 'stun:stun.cloudflare.com:3478' },
+                {
+                    urls: 'turn:openrelay.metered.ca:80',
+                    username: 'openrelayproject',
+                    credential: 'openrelayproject'
+                },
+                {
+                    urls: 'turn:openrelay.metered.ca:443',
+                    username: 'openrelayproject',
+                    credential: 'openrelayproject'
+                },
+                {
+                    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+                    username: 'openrelayproject',
+                    credential: 'openrelayproject'
+                },
+                {
+                    urls: 'turns:openrelay.metered.ca:443?transport=tcp',
+                    username: 'openrelayproject',
+                    credential: 'openrelayproject'
+                },
                 ...(window.__ICE_SERVERS__ || [])
             ],
-            iceCandidatePoolSize: 4
+            iceCandidatePoolSize: 2
+        },
+
+        normalizeSdp(descInput, defaultType = 'offer') {
+            let type = defaultType;
+            let sdp = '';
+            if (typeof descInput === 'object' && descInput !== null) {
+                type = descInput.type || defaultType;
+                sdp = descInput.sdp || '';
+            } else if (typeof descInput === 'string') {
+                sdp = descInput;
+            }
+            // Restore standard CRLF line endings and mandatory trailing \r\n stripped by Laravel TrimStrings middleware
+            sdp = sdp.replace(/\r?\n/g, '\r\n').trim() + '\r\n';
+            return { type, sdp };
+        },
+
+        waitForIceGathering(timeoutMs = 350) {
+            if (!this.peerConnection || this.peerConnection.iceGatheringState === 'complete') {
+                return Promise.resolve();
+            }
+            return new Promise((resolve) => {
+                let done = false;
+                const finish = () => {
+                    if (done) return;
+                    done = true;
+                    clearTimeout(timer);
+                    if (this.peerConnection) {
+                        this.peerConnection.removeEventListener('icegatheringstatechange', checkState);
+                    }
+                    resolve();
+                };
+                const checkState = () => {
+                    if (!this.peerConnection || this.peerConnection.iceGatheringState === 'complete') {
+                        finish();
+                    }
+                };
+                const timer = setTimeout(finish, timeoutMs);
+                this.peerConnection.addEventListener('icegatheringstatechange', checkState);
+            });
         },
 
         debugLog(...args) {
@@ -209,7 +267,7 @@ function callManagerComponent() {
         },
 
         attachAndPlayRemoteVideo() {
-            this.$nextTick(() => {
+            const bindVideo = () => {
                 const remoteVideo = document.getElementById('remoteVideo');
                 if (remoteVideo && this.remoteStream) {
                     if (remoteVideo.srcObject !== this.remoteStream) {
@@ -221,7 +279,10 @@ function callManagerComponent() {
                         vp.catch(e => this.debugWarn('remoteVideo play blocked:', e.message));
                     }
                 }
-            });
+            };
+            bindVideo();
+            this.$nextTick(bindVideo);
+            setTimeout(bindVideo, 100);
         },
 
         startRtpStatsMonitor() {
@@ -524,14 +585,18 @@ function callManagerComponent() {
                         this.startTimer();
                         await this.setupPeerConnection();
                         
-                        // Create WebRTC Offer (only negotiate video m-line when video call or screen sharing)
+                        // Create WebRTC Offer with audio & video ready
                         const offer = await this.peerConnection.createOffer({
                             offerToReceiveAudio: true,
-                            offerToReceiveVideo: this.callType === 'video' || this.isScreenSharing
+                            offerToReceiveVideo: true
                         });
-                        this.logSdpAudioSection(offer, 'Caller Outgoing Offer');
                         await this.peerConnection.setLocalDescription(offer);
-                        await this.sendSignal('webrtc-offer', { sdp: offer });
+                        await this.waitForIceGathering(350);
+                        const localOffer = this.peerConnection.localDescription || offer;
+                        this.logSdpAudioSection(localOffer, 'Caller Outgoing Offer');
+                        await this.sendSignal('webrtc-offer', {
+                            sdp: { type: localOffer.type, sdp: localOffer.sdp }
+                        });
                     }
                     break;
 
@@ -557,29 +622,31 @@ function callManagerComponent() {
                 case 'webrtc-offer':
                     if (this.callState === 'connected' && this.peerConnection) {
                         try {
-                            const desc = (typeof payload.sdp === 'object' && payload.sdp.type) 
-                                ? payload.sdp 
-                                : { type: 'offer', sdp: payload.sdp };
+                            const desc = this.normalizeSdp(payload.sdp, 'offer');
+                            this.logSdpAudioSection(desc, 'Incoming Offer');
 
-                            this.logSdpAudioSection(desc, 'Receiver Incoming Offer');
-
-                            if (this.peerConnection.signalingState !== 'stable') {
-                                await Promise.all([
-                                    this.peerConnection.setLocalDescription({ type: 'rollback' }),
-                                    this.peerConnection.setRemoteDescription(new RTCSessionDescription(desc))
-                                ]);
-                            } else {
-                                await this.peerConnection.setRemoteDescription(new RTCSessionDescription(desc));
+                            if (payload.sharing === true) {
+                                this.remoteHasVideo = true;
                             }
 
+                            if (this.peerConnection.signalingState !== 'stable') {
+                                try {
+                                    await this.peerConnection.setLocalDescription({ type: 'rollback' });
+                                } catch (rbErr) {
+                                    this.debugWarn('Rollback skipped or handled implicitly:', rbErr.message);
+                                }
+                            }
+                            await this.peerConnection.setRemoteDescription(new RTCSessionDescription(desc));
+
                             await this.drainIceCandidates();
-                            const answer = await this.peerConnection.createAnswer({
-                                offerToReceiveAudio: true,
-                                offerToReceiveVideo: this.callType === 'video' || this.isScreenSharing || this.remoteHasVideo
-                            });
-                            this.logSdpAudioSection(answer, 'Receiver Outgoing Answer');
+                            const answer = await this.peerConnection.createAnswer();
                             await this.peerConnection.setLocalDescription(answer);
-                            await this.sendSignal('webrtc-answer', { sdp: answer });
+                            await this.waitForIceGathering(250);
+                            const localAnswer = this.peerConnection.localDescription || answer;
+                            this.logSdpAudioSection(localAnswer, 'Outgoing Answer');
+                            await this.sendSignal('webrtc-answer', {
+                                sdp: { type: localAnswer.type, sdp: localAnswer.sdp }
+                            });
                         } catch (err) {
                             console.error('[WebRTC CallManager] Error handling offer:', err);
                         }
@@ -590,10 +657,8 @@ function callManagerComponent() {
                     if (this.callState === 'connected' && this.peerConnection) {
                         try {
                             if (this.peerConnection.signalingState === 'have-local-offer') {
-                                const desc = (typeof payload.sdp === 'object' && payload.sdp.type) 
-                                    ? payload.sdp 
-                                    : { type: 'answer', sdp: payload.sdp };
-                                this.logSdpAudioSection(desc, 'Caller Incoming Answer');
+                                const desc = this.normalizeSdp(payload.sdp, 'answer');
+                                this.logSdpAudioSection(desc, 'Incoming Answer');
                                 await this.peerConnection.setRemoteDescription(new RTCSessionDescription(desc));
                                 await this.drainIceCandidates();
                             }
@@ -726,6 +791,7 @@ function callManagerComponent() {
 
                 track.onunmute = () => {
                     this.debugLog(`🔊 Remote ${track.kind} track unmuted (RTP packets flowing): id=${track.id}`);
+                    this.mediaConnected = true;
                     if (track.kind === 'audio') {
                         this.attachAndPlayRemoteAudio();
                     } else if (track.kind === 'video') {
@@ -744,31 +810,15 @@ function callManagerComponent() {
 
                 if (track.kind === 'audio') {
                     // Use a dedicated audio-only MediaStream for <audio id="remoteAudio">
-                    if (!this.remoteAudioStream) {
-                        this.remoteAudioStream = new MediaStream();
-                    }
-                    this.remoteAudioStream.getAudioTracks().forEach(existing => {
-                        if (existing.id !== track.id) {
-                            this.remoteAudioStream.removeTrack(existing);
-                        }
-                    });
-                    if (!this.remoteAudioStream.getAudioTracks().some(existing => existing.id === track.id)) {
-                        this.remoteAudioStream.addTrack(track);
-                    }
+                    this.remoteAudioStream = new MediaStream([track]);
                     this.attachAndPlayRemoteAudio();
                 }
 
                 if (track.kind === 'video') {
-                    this.remoteHasVideo = true;
-                    if (event.streams && event.streams[0]) {
-                        this.remoteStream = event.streams[0];
-                    } else {
-                        if (!this.remoteStream) {
-                            this.remoteStream = new MediaStream();
-                        }
-                        if (!this.remoteStream.getVideoTracks().some(existing => existing.id === track.id)) {
-                            this.remoteStream.addTrack(track);
-                        }
+                    // Use a dedicated video MediaStream for <video id="remoteVideo">
+                    this.remoteStream = new MediaStream([track]);
+                    if (this.callType === 'video' || !track.muted) {
+                        this.remoteHasVideo = true;
                     }
                     this.attachAndPlayRemoteVideo();
                 }
@@ -807,17 +857,23 @@ function callManagerComponent() {
             };
         },
 
-        async renegotiate() {
+        async renegotiate(extraPayload = {}) {
             if (!this.peerConnection) return;
             try {
                 this.debugLog('🔄 Starting SDP renegotiation...');
                 const offer = await this.peerConnection.createOffer({
                     offerToReceiveAudio: true,
-                    offerToReceiveVideo: this.callType === 'video' || this.isScreenSharing || this.remoteHasVideo
+                    offerToReceiveVideo: true
                 });
-                this.logSdpAudioSection(offer, 'Renegotiation Offer');
                 await this.peerConnection.setLocalDescription(offer);
-                await this.sendSignal('webrtc-offer', { sdp: offer, renegotiation: true });
+                await this.waitForIceGathering(250);
+                const localOffer = this.peerConnection.localDescription || offer;
+                this.logSdpAudioSection(localOffer, 'Renegotiation Offer');
+                await this.sendSignal('webrtc-offer', {
+                    sdp: { type: localOffer.type, sdp: localOffer.sdp },
+                    renegotiation: true,
+                    ...extraPayload
+                });
             } catch (err) {
                 console.error('[WebRTC CallManager] Renegotiation error:', err);
             }
@@ -877,38 +933,37 @@ function callManagerComponent() {
                         throw new Error('No screen video track found');
                     }
 
-                    // Find existing video sender (video call)
-                    const videoSender = this.peerConnection 
-                        ? this.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video') 
-                        : null;
-
-                    if (videoSender) {
-                        console.log('[WebRTC CallManager] Replacing existing video track with screen track');
-                        await videoSender.replaceTrack(screenTrack);
-                    } else if (this.peerConnection) {
-                        console.log('[WebRTC CallManager] Adding new screen track to peer connection');
-                        this.screenSender = this.peerConnection.addTrack(screenTrack, this.screenStream);
-                        await this.renegotiate();
-                    }
-
                     this.isScreenSharing = true;
 
                     // Handle browser native stop sharing button
                     screenTrack.onended = () => {
-                        console.log('[WebRTC CallManager] Screen share ended via browser controls');
+                        this.debugLog('Screen share ended via browser controls');
                         this.stopScreenShare();
                     };
 
-                    // Update local PIP preview
+                    // Update local PIP preview immediately
                     this.$nextTick(() => {
                         const localVideo = document.getElementById('localVideo');
                         if (localVideo) {
                             localVideo.srcObject = this.screenStream;
+                            localVideo.play().catch(() => {});
                         }
                     });
 
-                    // Notify peer
+                    // Notify peer first so their video viewport is active
                     await this.sendSignal('screen-share-status', { sharing: true });
+
+                    if (this.peerConnection) {
+                        const videoSender = this.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
+                        if (videoSender) {
+                            this.debugLog('Replacing existing video track with screen track');
+                            await videoSender.replaceTrack(screenTrack);
+                        } else {
+                            this.debugLog('Adding new screen track to peer connection');
+                            this.screenSender = this.peerConnection.addTrack(screenTrack, this.screenStream);
+                        }
+                        await this.renegotiate({ sharing: true });
+                    }
 
                 } catch (err) {
                     console.error('[WebRTC CallManager] Screen share error / cancelled:', err);
@@ -935,10 +990,10 @@ function callManagerComponent() {
                     try {
                         this.peerConnection.removeTrack(this.screenSender);
                     } catch (e) {
-                        console.warn('[WebRTC CallManager] Error removing screen track:', e);
+                        this.debugWarn('Error removing screen track:', e);
                     }
                     this.screenSender = null;
-                    await this.renegotiate();
+                    await this.renegotiate({ sharing: false });
                 } else if (this.callType === 'video' && this.localStream) {
                     const videoTrack = this.localStream.getVideoTracks()[0];
                     const videoSender = this.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
@@ -1043,44 +1098,40 @@ function callManagerComponent() {
         },
 
         // ══════════════════════════════════════════════════════════════
-        // SIGNALING RELAY POST (SERIALIZED FIFO QUEUE)
+        // SIGNALING RELAY POST
         // ══════════════════════════════════════════════════════════════
-        sendSignal(type, payload = {}, specificTargetId = null) {
+        async sendSignal(type, payload = {}, specificTargetId = null) {
             const targetId = specificTargetId || this.targetUserId || this.callerId;
             if (!targetId) {
                 this.debugWarn('No targetId found for signal:', type);
-                return Promise.resolve();
+                return;
             }
 
             const roomId = this.roomId;
             const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '{{ csrf_token() }}';
 
-            this.signalQueue = this.signalQueue.then(async () => {
-                this.debugLog(`📤 Sending signal [${type}] to target: ${targetId}`);
-                try {
-                    const res = await axios.post('{{ route('call.signal') }}', {
-                        target_user_id: targetId,
-                        room_id: roomId,
-                        type: type,
-                        payload: payload
-                    }, {
-                        headers: {
-                            'X-CSRF-TOKEN': csrfToken,
-                            'X-Requested-With': 'XMLHttpRequest'
-                        }
-                    });
-                    this.debugLog(`✅ Signal [${type}] sent successfully`);
-                    return res.data;
-                } catch (err) {
-                    console.error('[WebRTC CallManager] Signaling send error:', err);
-                    if (type === 'incoming-call') {
-                        alert('Could not send call signal: ' + (err.response?.data?.message || err.message));
-                        this.resetCallState();
+            this.debugLog(`📤 Sending signal [${type}] to target: ${targetId}`);
+            try {
+                const res = await axios.post('{{ route('call.signal') }}', {
+                    target_user_id: targetId,
+                    room_id: roomId,
+                    type: type,
+                    payload: payload
+                }, {
+                    headers: {
+                        'X-CSRF-TOKEN': csrfToken,
+                        'X-Requested-With': 'XMLHttpRequest'
                     }
+                });
+                this.debugLog(`✅ Signal [${type}] sent successfully`);
+                return res.data;
+            } catch (err) {
+                console.error('[WebRTC CallManager] Signaling send error:', err);
+                if (type === 'incoming-call') {
+                    alert('Could not send call signal: ' + (err.response?.data?.message || err.message));
+                    this.resetCallState();
                 }
-            });
-
-            return this.signalQueue;
+            }
         },
 
         async logCallStatus(status) {
@@ -1492,8 +1543,8 @@ document.addEventListener('alpine:init', () => {
     width: 8px !important;
     height: 8px !important;
     border-radius: 50% !important;
-    background: #10b981 !important;
-    box-shadow: 0 0 8px #10b981 !important;
+    background: #10b981;
+    box-shadow: 0 0 8px #10b981;
 }
 
 .crm-header-name {
@@ -1825,34 +1876,30 @@ document.addEventListener('alpine:init', () => {
             <!-- Main Viewport (Visible when not minimized) -->
             <div class="crm-media-body" x-show="!isMinimized">
                 
-                <!-- Video Call OR Screen Sharing Viewport -->
-                <template x-if="callType === 'video' || isScreenSharing || remoteHasVideo">
-                    <div class="crm-video-viewport">
-                        <!-- Remote Video / Screen Feed -->
-                        <video id="remoteVideo" autoplay playsinline class="crm-video-feed" style="width: 100%; height: 100%; object-fit: contain; background: #000;"></video>
+                <!-- Video Call OR Screen Sharing Viewport (Always mounted via x-show so #remoteVideo is never null) -->
+                <div class="crm-video-viewport" x-show="callType === 'video' || isScreenSharing || remoteHasVideo">
+                    <!-- Remote Video / Screen Feed -->
+                    <video id="remoteVideo" autoplay playsinline muted class="crm-video-feed" style="width: 100%; height: 100%; object-fit: contain; background: #000;"></video>
 
-                        <!-- Local Video / Screen PIP -->
-                        <div class="crm-pip-box" x-show="callType === 'video' || isScreenSharing">
-                            <video id="localVideo" autoplay playsinline muted class="crm-video-feed" :style="isScreenSharing ? 'object-fit: contain; transform: none;' : 'object-fit: cover; transform: scaleX(-1);'"></video>
-                            <span class="crm-pip-label" x-text="isScreenSharing ? 'Your Screen' : 'You'"></span>
-                        </div>
+                    <!-- Local Video / Screen PIP -->
+                    <div class="crm-pip-box" x-show="callType === 'video' || isScreenSharing">
+                        <video id="localVideo" autoplay playsinline muted class="crm-video-feed" :style="isScreenSharing ? 'object-fit: contain; transform: none;' : 'object-fit: cover; transform: scaleX(-1);'"></video>
+                        <span class="crm-pip-label" x-text="isScreenSharing ? 'Your Screen' : 'You'"></span>
                     </div>
-                </template>
+                </div>
 
                 <!-- Audio-Only Call Viewport (when neither side is sharing video or screen) -->
-                <template x-if="!(callType === 'video' || isScreenSharing || remoteHasVideo)">
-                    <div class="crm-audio-viewport">
-                        <div class="crm-avatar-audio-box">
-                            <div class="crm-avatar-audio">
-                                <span x-text="remoteUserName ? remoteUserName.charAt(0).toUpperCase() : 'U'"></span>
-                            </div>
-                            <div class="crm-pulse-circle"></div>
+                <div class="crm-audio-viewport" x-show="!(callType === 'video' || isScreenSharing || remoteHasVideo)">
+                    <div class="crm-avatar-audio-box">
+                        <div class="crm-avatar-audio">
+                            <span x-text="remoteUserName ? remoteUserName.charAt(0).toUpperCase() : 'U'"></span>
                         </div>
-                        <h3 class="crm-calling-target" style="margin-top: 16px;" x-text="remoteUserName"></h3>
-                        <p class="crm-calling-subtext" :style="mediaConnected ? 'color: #10b981;' : 'color: #f59e0b;'" x-text="mediaConnected ? 'Connected' : 'Connecting...'"></p>
-                        <div class="crm-duration-pill" x-text="formattedDuration"></div>
+                        <div class="crm-pulse-circle"></div>
                     </div>
-                </template>
+                    <h3 class="crm-calling-target" style="margin-top: 16px;" x-text="remoteUserName"></h3>
+                    <p class="crm-calling-subtext" :style="mediaConnected ? 'color: #10b981;' : 'color: #f59e0b;'" x-text="mediaConnected ? 'Connected' : 'Connecting...'"></p>
+                    <div class="crm-duration-pill" x-text="formattedDuration"></div>
+                </div>
             </div>
 
             <!-- Controls Footer Bar -->
