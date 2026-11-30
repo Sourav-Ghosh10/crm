@@ -7,6 +7,7 @@ function callManagerComponent() {
     return {
         currentUserId: {{ auth()->id() ?? 'null' }},
         currentUserName: "{{ addslashes(auth()->user()->name ?? '') }}",
+        isDebug: {{ config('app.debug') ? 'true' : 'false' }},
         callState: 'idle', // 'idle', 'calling', 'ringing', 'connected'
         callType: 'audio', // 'audio' or 'video'
         roomId: null,
@@ -21,43 +22,264 @@ function callManagerComponent() {
         isAccepting: false,
         remoteHasVideo: false,
         mediaConnected: false,
+        audioPlaybackBlocked: false,
         screenSender: null,
         durationSeconds: 0,
         timerInterval: null,
         callTimeout: null,
         audioContext: null,
+        playbackAudioContext: null,
+        remoteAudioSourceNode: null,
         ringtoneInterval: null,
+        rtpStatsInterval: null,
         peerConnection: null,
         localStream: null,
         remoteStream: null,
+        remoteAudioStream: null,
         screenStream: null,
         iceCandidateQueue: [],
         processedSignalIds: new Set(),
+        signalQueue: Promise.resolve(),
 
         rtcConfig: {
             iceServers: [
                 { urls: 'stun:stun.l.google.com:19302' },
                 { urls: 'stun:stun1.l.google.com:19302' },
                 { urls: 'stun:stun2.l.google.com:19302' },
-                { urls: 'stun:stun3.l.google.com:19302' },
-                { urls: 'stun:stun4.l.google.com:19302' },
-                {
-                    urls: 'turn:openrelay.metered.ca:80',
-                    username: 'openrelayproject',
-                    credential: 'openrelayproject'
-                },
-                {
-                    urls: 'turn:openrelay.metered.ca:443',
-                    username: 'openrelayproject',
-                    credential: 'openrelayproject'
-                },
-                {
-                    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-                    username: 'openrelayproject',
-                    credential: 'openrelayproject'
-                }
+                { urls: 'stun:stun.cloudflare.com:3478' },
+                ...(window.__ICE_SERVERS__ || [])
             ],
-            iceCandidatePoolSize: 10
+            iceCandidatePoolSize: 4
+        },
+
+        debugLog(...args) {
+            if (this.isDebug) {
+                console.log('[WebRTC Debug]', ...args);
+            }
+        },
+
+        debugWarn(...args) {
+            if (this.isDebug) {
+                console.warn('[WebRTC Debug]', ...args);
+            }
+        },
+
+        logAudioTracks(stream, label = 'Stream') {
+            if (!this.isDebug) return;
+            if (!stream) {
+                this.debugWarn(`${label}: stream is null`);
+                return;
+            }
+            const audioTracks = stream.getAudioTracks();
+            this.debugLog(`🎤 ${label} Audio Tracks (${audioTracks.length}):`, audioTracks.map(t => ({
+                id: t.id,
+                label: t.label,
+                enabled: t.enabled,
+                muted: t.muted,
+                readyState: t.readyState,
+                settings: t.getSettings ? t.getSettings() : {}
+            })));
+        },
+
+        logSdpAudioSection(sdpObj, label = 'SDP') {
+            if (!this.isDebug || !sdpObj) return;
+            const sdpStr = typeof sdpObj === 'string' ? sdpObj : (sdpObj.sdp || '');
+            const lines = sdpStr.split(/\r?\n/);
+            let inAudio = false;
+            const audioLines = [];
+            for (const line of lines) {
+                if (line.startsWith('m=audio')) {
+                    inAudio = true;
+                    audioLines.push(line);
+                } else if (line.startsWith('m=')) {
+                    inAudio = false;
+                } else if (inAudio && (
+                    line.startsWith('a=sendrecv') ||
+                    line.startsWith('a=sendonly') ||
+                    line.startsWith('a=recvonly') ||
+                    line.startsWith('a=inactive') ||
+                    line.startsWith('a=mid:') ||
+                    line.startsWith('a=rtpmap:111') ||
+                    line.startsWith('a=ssrc:') ||
+                    line.startsWith('a=setup:')
+                )) {
+                    audioLines.push(line);
+                }
+            }
+            this.debugLog(`📄 ${label} Audio Section Summary:`, {
+                hasAudioSection: audioLines.some(l => l.startsWith('m=audio')),
+                direction: audioLines.find(l => /^a=(sendrecv|sendonly|recvonly|inactive)/.test(l)) || 'unknown',
+                hasAudioSsrc: audioLines.some(l => l.startsWith('a=ssrc:')),
+                lines: audioLines
+            });
+        },
+
+        unlockRemoteAudio() {
+            try {
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (AudioCtx) {
+                    if (!this.playbackAudioContext || this.playbackAudioContext.state === 'closed') {
+                        this.playbackAudioContext = new AudioCtx();
+                    }
+                    if (this.playbackAudioContext.state === 'suspended') {
+                        this.playbackAudioContext.resume().catch(() => {});
+                    }
+
+                    // Prime <audio id="remoteAudio"> with a real silent MediaStream during the user click gesture
+                    const remoteAudio = document.getElementById('remoteAudio');
+                    if (remoteAudio && !this.remoteAudioStream) {
+                        const dest = this.playbackAudioContext.createMediaStreamDestination();
+                        const osc = this.playbackAudioContext.createOscillator();
+                        const gain = this.playbackAudioContext.createGain();
+                        gain.gain.value = 0.0001;
+                        osc.connect(gain);
+                        gain.connect(dest);
+                        osc.start();
+                        osc.stop(this.playbackAudioContext.currentTime + 0.05);
+
+                        remoteAudio.srcObject = dest.stream;
+                        remoteAudio.muted = false;
+                        remoteAudio.volume = 1.0;
+                        remoteAudio.play().then(() => {
+                            this.debugLog('🔊 remoteAudio element unlocked via user gesture');
+                        }).catch(err => {
+                            this.debugWarn('remoteAudio gesture prime play() rejected:', err.message);
+                        });
+                    }
+                }
+            } catch (e) {
+                this.debugWarn('unlockRemoteAudio error:', e);
+            }
+        },
+
+        attachAndPlayRemoteAudio() {
+            const remoteAudio = document.getElementById('remoteAudio');
+            if (!remoteAudio || !this.remoteAudioStream) return;
+
+            this.logAudioTracks(this.remoteAudioStream, 'RemoteAudioStream');
+
+            if (remoteAudio.srcObject !== this.remoteAudioStream) {
+                remoteAudio.srcObject = this.remoteAudioStream;
+            }
+            remoteAudio.muted = false;
+            remoteAudio.volume = 1.0;
+
+            const playPromise = remoteAudio.play();
+            if (playPromise !== undefined) {
+                playPromise.then(() => {
+                    this.audioPlaybackBlocked = false;
+                    this.debugLog('🔊 Remote audio playback active on #remoteAudio (paused=' + remoteAudio.paused + ', volume=' + remoteAudio.volume + ')');
+                }).catch(err => {
+                    this.debugWarn('❌ Remote audio playback blocked or failed on #remoteAudio:', err.name, err.message);
+                    this.audioPlaybackBlocked = true;
+                    this.connectWebAudioFallback();
+                });
+            }
+        },
+
+        connectWebAudioFallback() {
+            try {
+                if (!this.remoteAudioStream || this.remoteAudioStream.getAudioTracks().length === 0) return;
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (!AudioCtx) return;
+
+                if (!this.playbackAudioContext || this.playbackAudioContext.state === 'closed') {
+                    this.playbackAudioContext = new AudioCtx();
+                }
+                if (this.playbackAudioContext.state === 'suspended') {
+                    this.playbackAudioContext.resume().catch(() => {});
+                }
+                if (this.remoteAudioSourceNode) {
+                    try { this.remoteAudioSourceNode.disconnect(); } catch (e) {}
+                }
+                this.remoteAudioSourceNode = this.playbackAudioContext.createMediaStreamSource(this.remoteAudioStream);
+                this.remoteAudioSourceNode.connect(this.playbackAudioContext.destination);
+                this.debugLog('🔊 Connected remoteAudioStream through Web Audio API destination (state=' + this.playbackAudioContext.state + ')');
+            } catch (e) {
+                this.debugWarn('Web Audio fallback error:', e);
+            }
+        },
+
+        resumeBlockedAudio() {
+            this.unlockRemoteAudio();
+            if (this.playbackAudioContext && this.playbackAudioContext.state === 'suspended') {
+                this.playbackAudioContext.resume().catch(() => {});
+            }
+            this.attachAndPlayRemoteAudio();
+        },
+
+        attachAndPlayRemoteVideo() {
+            this.$nextTick(() => {
+                const remoteVideo = document.getElementById('remoteVideo');
+                if (remoteVideo && this.remoteStream) {
+                    if (remoteVideo.srcObject !== this.remoteStream) {
+                        remoteVideo.srcObject = this.remoteStream;
+                    }
+                    remoteVideo.muted = true;
+                    const vp = remoteVideo.play();
+                    if (vp !== undefined) {
+                        vp.catch(e => this.debugWarn('remoteVideo play blocked:', e.message));
+                    }
+                }
+            });
+        },
+
+        startRtpStatsMonitor() {
+            this.stopRtpStatsMonitor();
+            if (!this.isDebug) return;
+
+            this.rtpStatsInterval = setInterval(async () => {
+                if (!this.peerConnection || this.callState !== 'connected') return;
+                try {
+                    const stats = await this.peerConnection.getStats();
+                    let outboundAudio = null;
+                    let inboundAudio = null;
+                    let activePair = null;
+
+                    stats.forEach(report => {
+                        if (report.type === 'outbound-rtp' && (report.kind === 'audio' || report.mediaType === 'audio')) {
+                            outboundAudio = {
+                                packetsSent: report.packetsSent,
+                                bytesSent: report.bytesSent
+                            };
+                        } else if (report.type === 'inbound-rtp' && (report.kind === 'audio' || report.mediaType === 'audio')) {
+                            inboundAudio = {
+                                packetsReceived: report.packetsReceived,
+                                bytesReceived: report.bytesReceived,
+                                packetsLost: report.packetsLost,
+                                jitter: report.jitter,
+                                audioLevel: report.audioLevel
+                            };
+                        } else if (report.type === 'candidate-pair' && (report.state === 'succeeded' || report.nominated)) {
+                            activePair = {
+                                state: report.state,
+                                nominated: report.nominated,
+                                rtt: report.currentRoundTripTime,
+                                bytesSent: report.bytesSent,
+                                bytesReceived: report.bytesReceived
+                            };
+                        }
+                    });
+
+                    this.debugLog('📊 Audio RTP Stats:', {
+                        iceState: this.peerConnection.iceConnectionState,
+                        pcState: this.peerConnection.connectionState,
+                        signalingState: this.peerConnection.signalingState,
+                        outboundAudio,
+                        inboundAudio,
+                        activePair
+                    });
+                } catch (e) {
+                    this.debugWarn('Failed to read RTP stats:', e);
+                }
+            }, 3000);
+        },
+
+        stopRtpStatsMonitor() {
+            if (this.rtpStatsInterval) {
+                clearInterval(this.rtpStatsInterval);
+                this.rtpStatsInterval = null;
+            }
         },
 
         get formattedDuration() {
@@ -153,17 +375,14 @@ function callManagerComponent() {
         // CALL INITIATION (CALLER SIDE)
         // ══════════════════════════════════════════════════════════════
         async startCall(detail) {
-            console.log('[WebRTC CallManager] startCall triggered:', detail);
+            this.debugLog('startCall triggered:', detail);
             if (this.callState !== 'idle') {
                 alert('You are already on an active call.');
                 return;
             }
 
-            // Unlock remoteAudio element on user interaction gesture
-            const remoteAudio = document.getElementById('remoteAudio');
-            if (remoteAudio) {
-                remoteAudio.play().catch(() => {});
-            }
+            // Genuinely unlock remoteAudio element and Web Audio context on user click gesture
+            this.unlockRemoteAudio();
 
             this.targetUserId = detail.targetUserId;
             this.remoteUserName = detail.targetUserName || 'User';
@@ -176,6 +395,7 @@ function callManagerComponent() {
             try {
                 // Request user media with echo cancellation and noise suppression
                 this.localStream = await this.getLocalUserMedia();
+                this.logAudioTracks(this.localStream, 'Caller LocalStream');
 
                 this.attachLocalVideo();
                 this.startRingTone('outgoing');
@@ -234,6 +454,16 @@ function callManagerComponent() {
             const senderId = data.senderId;
             const payload = data.payload || {};
 
+            // Ignore empty end-of-candidates signals that Laravel converted from "" to null
+            if (type === 'webrtc-ice-candidate') {
+                const cand = payload?.candidate;
+                const candStr = typeof cand === 'string' ? cand : cand?.candidate;
+                if (!cand || !candStr) {
+                    this.debugLog('⏭ Ignoring empty end-of-candidates ICE signal');
+                    return;
+                }
+            }
+
             // Robust deduplication: prevent candidate collisions while dropping true duplicate signals
             let signalId = data.signalId;
             if (!signalId) {
@@ -255,7 +485,7 @@ function callManagerComponent() {
                 this.processedSignalIds = new Set();
             }
             if (this.processedSignalIds.has(signalId)) {
-                console.log(`[WebRTC CallManager] ⏭ Duplicate signal [${type}] from sender ${senderId} ignored.`);
+                this.debugLog(`⏭ Duplicate signal [${type}] from sender ${senderId} ignored.`);
                 return;
             }
             this.processedSignalIds.add(signalId);
@@ -263,19 +493,17 @@ function callManagerComponent() {
                 if (this.processedSignalIds) this.processedSignalIds.delete(signalId);
             }, 8000);
 
-            console.log(`[WebRTC CallManager] ✅ Handling valid signal [${type}] from sender ${senderId}:`, data);
+            this.debugLog(`✅ Handling valid signal [${type}] from sender ${senderId}`);
 
             switch (type) {
                 case 'incoming-call':
                     if (this.callState !== 'idle') {
-                        // Check if this signal is from the current active/ringing caller
                         const currentPeerId = this.callerId || this.targetUserId;
                         if (currentPeerId && parseInt(currentPeerId) === parseInt(senderId)) {
-                            console.log('[WebRTC CallManager] Duplicate incoming-call from existing peer', senderId, '- ignoring.');
+                            this.debugLog('Duplicate incoming-call from existing peer', senderId, '- ignoring.');
                             return;
                         }
-                        // Genuinely on another call with someone else
-                        console.log('[WebRTC CallManager] Busy: incoming call from', senderId, 'while currently in state', this.callState, 'with', currentPeerId);
+                        this.debugLog('Busy: incoming call from', senderId, 'while currently in state', this.callState, 'with', currentPeerId);
                         this.sendSignal('call-busy', {}, senderId);
                         return;
                     }
@@ -296,13 +524,14 @@ function callManagerComponent() {
                         this.startTimer();
                         await this.setupPeerConnection();
                         
-                        // Create WebRTC Offer with audio & video transceivers ready
+                        // Create WebRTC Offer (only negotiate video m-line when video call or screen sharing)
                         const offer = await this.peerConnection.createOffer({
                             offerToReceiveAudio: true,
-                            offerToReceiveVideo: true
+                            offerToReceiveVideo: this.callType === 'video' || this.isScreenSharing
                         });
+                        this.logSdpAudioSection(offer, 'Caller Outgoing Offer');
                         await this.peerConnection.setLocalDescription(offer);
-                        this.sendSignal('webrtc-offer', { sdp: offer });
+                        await this.sendSignal('webrtc-offer', { sdp: offer });
                     }
                     break;
 
@@ -332,6 +561,8 @@ function callManagerComponent() {
                                 ? payload.sdp 
                                 : { type: 'offer', sdp: payload.sdp };
 
+                            this.logSdpAudioSection(desc, 'Receiver Incoming Offer');
+
                             if (this.peerConnection.signalingState !== 'stable') {
                                 await Promise.all([
                                     this.peerConnection.setLocalDescription({ type: 'rollback' }),
@@ -344,10 +575,11 @@ function callManagerComponent() {
                             await this.drainIceCandidates();
                             const answer = await this.peerConnection.createAnswer({
                                 offerToReceiveAudio: true,
-                                offerToReceiveVideo: true
+                                offerToReceiveVideo: this.callType === 'video' || this.isScreenSharing || this.remoteHasVideo
                             });
+                            this.logSdpAudioSection(answer, 'Receiver Outgoing Answer');
                             await this.peerConnection.setLocalDescription(answer);
-                            this.sendSignal('webrtc-answer', { sdp: answer });
+                            await this.sendSignal('webrtc-answer', { sdp: answer });
                         } catch (err) {
                             console.error('[WebRTC CallManager] Error handling offer:', err);
                         }
@@ -361,6 +593,7 @@ function callManagerComponent() {
                                 const desc = (typeof payload.sdp === 'object' && payload.sdp.type) 
                                     ? payload.sdp 
                                     : { type: 'answer', sdp: payload.sdp };
+                                this.logSdpAudioSection(desc, 'Caller Incoming Answer');
                                 await this.peerConnection.setRemoteDescription(new RTCSessionDescription(desc));
                                 await this.drainIceCandidates();
                             }
@@ -371,32 +604,26 @@ function callManagerComponent() {
                     break;
 
                 case 'webrtc-ice-candidate':
-                    if (payload && payload.candidate) {
+                    if (payload && payload.candidate && payload.candidate.candidate) {
                         const candidate = payload.candidate;
                         if (this.peerConnection && this.peerConnection.remoteDescription && this.peerConnection.remoteDescription.type) {
                             try {
                                 await this.peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
+                                this.debugLog('🧊 Added remote ICE candidate:', candidate.candidate);
                             } catch (e) {
-                                console.error('[WebRTC CallManager] Error adding ICE candidate:', e);
+                                this.debugWarn('Error adding ICE candidate:', e.message);
                             }
                         } else {
+                            this.debugLog('🧊 Queued remote ICE candidate (awaiting remoteDescription):', candidate.candidate);
                             this.iceCandidateQueue.push(candidate);
                         }
                     }
                     break;
 
                 case 'screen-share-status':
-                    console.log('[WebRTC CallManager] Received screen-share-status:', payload);
+                    this.debugLog('Received screen-share-status:', payload);
                     this.remoteHasVideo = (this.callType === 'video') || !!payload.sharing;
-                    this.$nextTick(() => {
-                        const remoteVideo = document.getElementById('remoteVideo');
-                        if (remoteVideo && this.remoteStream) {
-                            if (remoteVideo.srcObject !== this.remoteStream) {
-                                remoteVideo.srcObject = this.remoteStream;
-                            }
-                            remoteVideo.play().catch(e => console.warn('[WebRTC] remoteVideo play err on screen status:', e));
-                        }
-                    });
+                    this.attachAndPlayRemoteVideo();
                     break;
 
                 case 'call-ended':
@@ -414,11 +641,8 @@ function callManagerComponent() {
             if (this.isAccepting) return;
             this.isAccepting = true;
 
-            // Unlock remoteAudio element on user interaction gesture
-            const remoteAudio = document.getElementById('remoteAudio');
-            if (remoteAudio) {
-                remoteAudio.play().catch(() => {});
-            }
+            // Genuinely unlock remoteAudio element and Web Audio context on user click gesture
+            this.unlockRemoteAudio();
 
             this.stopRingTone();
             this.callState = 'connected';
@@ -427,6 +651,7 @@ function callManagerComponent() {
             try {
                 // Get media stream with echo cancellation and noise suppression
                 this.localStream = await this.getLocalUserMedia();
+                this.logAudioTracks(this.localStream, 'Receiver LocalStream');
 
                 this.attachLocalVideo();
                 await this.setupPeerConnection();
@@ -458,10 +683,12 @@ function callManagerComponent() {
             if (!this.peerConnection || !this.peerConnection.remoteDescription) return;
             while (this.iceCandidateQueue.length > 0) {
                 const cand = this.iceCandidateQueue.shift();
+                if (!cand || !cand.candidate) continue;
                 try {
                     await this.peerConnection.addIceCandidate(new RTCIceCandidate(cand));
+                    this.debugLog('🧊 Drained queued remote ICE candidate:', cand.candidate);
                 } catch (e) {
-                    console.warn('[WebRTC CallManager] Error adding queued ICE candidate:', e);
+                    this.debugWarn('Error adding queued ICE candidate:', e.message);
                 }
             }
         },
@@ -472,72 +699,95 @@ function callManagerComponent() {
             // Add local tracks to peer connection
             if (this.localStream) {
                 this.localStream.getTracks().forEach(track => {
+                    track.enabled = track.kind === 'audio' ? !this.isMuted : this.isCameraOn;
                     this.peerConnection.addTrack(track, this.localStream);
+                    this.debugLog(`➕ Added local ${track.kind} track to PeerConnection (id=${track.id}, enabled=${track.enabled})`);
                 });
             }
 
-            // Handle ICE Candidates
+            // Handle ICE Candidates (filter out empty end-of-candidates strings)
             this.peerConnection.onicecandidate = (event) => {
-                if (event.candidate) {
-                    const c = event.candidate.toJSON ? event.candidate.toJSON() : event.candidate;
+                if (event.candidate && event.candidate.candidate) {
+                    const c = event.candidate.toJSON ? event.candidate.toJSON() : {
+                        candidate: event.candidate.candidate,
+                        sdpMid: event.candidate.sdpMid,
+                        sdpMLineIndex: event.candidate.sdpMLineIndex,
+                        usernameFragment: event.candidate.usernameFragment
+                    };
+                    this.debugLog('🧊 Local ICE candidate gathered:', c.candidate);
                     this.sendSignal('webrtc-ice-candidate', { candidate: c });
                 }
             };
 
             // Handle Remote Stream Arrival
             this.peerConnection.ontrack = (event) => {
-                console.log('[WebRTC CallManager] 🎙 Remote track arrived:', event.track.kind, 'enabled:', event.track.enabled);
-                
-                if (event.streams && event.streams[0]) {
-                    this.remoteStream = event.streams[0];
-                } else {
-                    if (!this.remoteStream) {
-                        this.remoteStream = new MediaStream();
+                const track = event.track;
+                this.debugLog(`🎙 Remote track arrived: kind=${track.kind}, id=${track.id}, enabled=${track.enabled}, muted=${track.muted}, readyState=${track.readyState}`);
+
+                track.onunmute = () => {
+                    this.debugLog(`🔊 Remote ${track.kind} track unmuted (RTP packets flowing): id=${track.id}`);
+                    if (track.kind === 'audio') {
+                        this.attachAndPlayRemoteAudio();
+                    } else if (track.kind === 'video') {
+                        this.remoteHasVideo = true;
+                        this.attachAndPlayRemoteVideo();
                     }
-                    this.remoteStream.addTrack(event.track);
+                };
+
+                track.onmute = () => {
+                    this.debugLog(`🔇 Remote ${track.kind} track muted: id=${track.id}`);
+                };
+
+                track.onended = () => {
+                    this.debugLog(`⏹ Remote ${track.kind} track ended: id=${track.id}`);
+                };
+
+                if (track.kind === 'audio') {
+                    // Use a dedicated audio-only MediaStream for <audio id="remoteAudio">
+                    if (!this.remoteAudioStream) {
+                        this.remoteAudioStream = new MediaStream();
+                    }
+                    this.remoteAudioStream.getAudioTracks().forEach(existing => {
+                        if (existing.id !== track.id) {
+                            this.remoteAudioStream.removeTrack(existing);
+                        }
+                    });
+                    if (!this.remoteAudioStream.getAudioTracks().some(existing => existing.id === track.id)) {
+                        this.remoteAudioStream.addTrack(track);
+                    }
+                    this.attachAndPlayRemoteAudio();
                 }
 
-                if (event.track.kind === 'video') {
+                if (track.kind === 'video') {
                     this.remoteHasVideo = true;
-                }
-
-                // Dedicated remote audio output (always unmuted)
-                const remoteAudio = document.getElementById('remoteAudio');
-                if (remoteAudio) {
-                    if (remoteAudio.srcObject !== this.remoteStream) {
-                        remoteAudio.srcObject = this.remoteStream;
-                    }
-                    remoteAudio.muted = false;
-                    remoteAudio.volume = 1.0;
-                    const p = remoteAudio.play();
-                    if (p !== undefined) {
-                        p.catch(e => console.warn('[WebRTC] remoteAudio autoplay blocked:', e));
-                    }
-                }
-
-                // Attach to video element (kept muted to avoid audio echo)
-                this.$nextTick(() => {
-                    const remoteVideo = document.getElementById('remoteVideo');
-                    if (remoteVideo) {
-                        if (remoteVideo.srcObject !== this.remoteStream) {
-                            remoteVideo.srcObject = this.remoteStream;
+                    if (event.streams && event.streams[0]) {
+                        this.remoteStream = event.streams[0];
+                    } else {
+                        if (!this.remoteStream) {
+                            this.remoteStream = new MediaStream();
                         }
-                        remoteVideo.muted = true;
-                        const vp = remoteVideo.play();
-                        if (vp !== undefined) {
-                            vp.catch(e => console.warn('[WebRTC] remoteVideo play blocked:', e));
+                        if (!this.remoteStream.getVideoTracks().some(existing => existing.id === track.id)) {
+                            this.remoteStream.addTrack(track);
                         }
                     }
-                });
+                    this.attachAndPlayRemoteVideo();
+                }
+            };
+
+            this.peerConnection.onsignalingstatechange = () => {
+                if (!this.peerConnection) return;
+                this.debugLog('📡 Signaling state changed:', this.peerConnection.signalingState);
             };
 
             this.peerConnection.oniceconnectionstatechange = () => {
                 const iceState = this.peerConnection ? this.peerConnection.iceConnectionState : 'closed';
-                console.log('[WebRTC CallManager] ICE connection state:', iceState);
+                this.debugLog('🧊 ICE connection state:', iceState);
                 if (iceState === 'connected' || iceState === 'completed') {
                     this.mediaConnected = true;
+                    this.attachAndPlayRemoteAudio();
+                    this.startRtpStatsMonitor();
                 } else if (iceState === 'failed') {
-                    console.warn('[WebRTC CallManager] ICE connection failed, restarting ICE if supported...');
+                    this.debugWarn('ICE connection failed, restarting ICE if supported...');
                     if (this.peerConnection && this.peerConnection.restartIce) {
                         this.peerConnection.restartIce();
                     }
@@ -546,11 +796,13 @@ function callManagerComponent() {
 
             this.peerConnection.onconnectionstatechange = () => {
                 const state = this.peerConnection ? this.peerConnection.connectionState : 'closed';
-                console.log('[WebRTC CallManager] Connection state changed:', state);
+                this.debugLog('🔗 PeerConnection state changed:', state);
                 if (state === 'connected') {
                     this.mediaConnected = true;
+                    this.attachAndPlayRemoteAudio();
+                    this.startRtpStatsMonitor();
                 } else if (state === 'failed') {
-                    console.warn('[WebRTC CallManager] Peer connection failed.');
+                    this.debugWarn('PeerConnection failed.');
                 }
             };
         },
@@ -558,11 +810,12 @@ function callManagerComponent() {
         async renegotiate() {
             if (!this.peerConnection) return;
             try {
-                console.log('[WebRTC CallManager] 🔄 Starting SDP renegotiation...');
+                this.debugLog('🔄 Starting SDP renegotiation...');
                 const offer = await this.peerConnection.createOffer({
                     offerToReceiveAudio: true,
-                    offerToReceiveVideo: true
+                    offerToReceiveVideo: this.callType === 'video' || this.isScreenSharing || this.remoteHasVideo
                 });
+                this.logSdpAudioSection(offer, 'Renegotiation Offer');
                 await this.peerConnection.setLocalDescription(offer);
                 await this.sendSignal('webrtc-offer', { sdp: offer, renegotiation: true });
             } catch (err) {
@@ -727,7 +980,14 @@ function callManagerComponent() {
             if (this.callTimeout) clearTimeout(this.callTimeout);
             this.stopTimer();
             this.stopRingTone();
+            this.stopRtpStatsMonitor();
             this.isAccepting = false;
+
+            // Disconnect Web Audio fallback source if connected
+            if (this.remoteAudioSourceNode) {
+                try { this.remoteAudioSourceNode.disconnect(); } catch (e) {}
+                this.remoteAudioSourceNode = null;
+            }
 
             // Stop local media tracks
             if (this.localStream) {
@@ -769,9 +1029,11 @@ function callManagerComponent() {
             this.targetUserId = null;
             this.callerId = null;
             this.remoteStream = null;
+            this.remoteAudioStream = null;
             this.screenSender = null;
             this.remoteHasVideo = false;
             this.mediaConnected = false;
+            this.audioPlaybackBlocked = false;
             this.iceCandidateQueue = [];
             this.isMinimized = false;
             this.isMuted = false;
@@ -781,37 +1043,44 @@ function callManagerComponent() {
         },
 
         // ══════════════════════════════════════════════════════════════
-        // SIGNALING RELAY POST
+        // SIGNALING RELAY POST (SERIALIZED FIFO QUEUE)
         // ══════════════════════════════════════════════════════════════
-        async sendSignal(type, payload = {}, specificTargetId = null) {
+        sendSignal(type, payload = {}, specificTargetId = null) {
             const targetId = specificTargetId || this.targetUserId || this.callerId;
-            console.log(`[WebRTC CallManager] sendSignal [${type}] to target:`, targetId, 'room:', this.roomId);
             if (!targetId) {
-                console.warn('[WebRTC CallManager] No targetId found for signal:', type);
-                return;
+                this.debugWarn('No targetId found for signal:', type);
+                return Promise.resolve();
             }
 
-            try {
-                const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '{{ csrf_token() }}';
-                const res = await axios.post('{{ route('call.signal') }}', {
-                    target_user_id: targetId,
-                    room_id: this.roomId,
-                    type: type,
-                    payload: payload
-                }, {
-                    headers: {
-                        'X-CSRF-TOKEN': csrfToken,
-                        'X-Requested-With': 'XMLHttpRequest'
+            const roomId = this.roomId;
+            const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '{{ csrf_token() }}';
+
+            this.signalQueue = this.signalQueue.then(async () => {
+                this.debugLog(`📤 Sending signal [${type}] to target: ${targetId}`);
+                try {
+                    const res = await axios.post('{{ route('call.signal') }}', {
+                        target_user_id: targetId,
+                        room_id: roomId,
+                        type: type,
+                        payload: payload
+                    }, {
+                        headers: {
+                            'X-CSRF-TOKEN': csrfToken,
+                            'X-Requested-With': 'XMLHttpRequest'
+                        }
+                    });
+                    this.debugLog(`✅ Signal [${type}] sent successfully`);
+                    return res.data;
+                } catch (err) {
+                    console.error('[WebRTC CallManager] Signaling send error:', err);
+                    if (type === 'incoming-call') {
+                        alert('Could not send call signal: ' + (err.response?.data?.message || err.message));
+                        this.resetCallState();
                     }
-                });
-                console.log(`[WebRTC CallManager] Signal [${type}] sent successfully:`, res.data);
-            } catch (err) {
-                console.error('[WebRTC CallManager] Signaling send error:', err);
-                if (type === 'incoming-call') {
-                    alert('Could not send call signal: ' + (err.response?.data?.message || err.message));
-                    this.resetCallState();
                 }
-            }
+            });
+
+            return this.signalQueue;
         },
 
         async logCallStatus(status) {
@@ -1545,6 +1814,12 @@ document.addEventListener('alpine:init', () => {
                         </svg>
                     </button>
                 </div>
+            </div>
+
+            <!-- Autoplay Blocked Recovery Banner -->
+            <div x-cloak x-show="audioPlaybackBlocked" @click="resumeBlockedAudio()"
+                 style="background: #f59e0b; color: #0f172a; padding: 8px 14px; font-size: 12px; font-weight: 700; text-align: center; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px;">
+                <span>🔇 Browser blocked call audio — Click here to enable sound</span>
             </div>
 
             <!-- Main Viewport (Visible when not minimized) -->

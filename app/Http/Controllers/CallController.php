@@ -17,7 +17,7 @@ class CallController extends Controller
     public function signal(Request $request)
     {
         $data = $request->validate([
-            'target_user_id' => 'required|integer|exists:users,id',
+            'target_user_id' => 'required|integer',
             'room_id'        => 'nullable|integer',
             'type'           => 'required|string',
             'payload'        => 'nullable',
@@ -25,14 +25,14 @@ class CallController extends Controller
 
         $currentUser = auth()->user();
 
-        \Illuminate\Support\Facades\Log::info('[CallController@signal] Received signal request:', [
-            'sender_id'      => $currentUser->id,
-            'sender_name'    => $currentUser->name,
-            'target_user_id' => $data['target_user_id'],
-            'room_id'        => $data['room_id'] ?? null,
-            'type'           => $data['type'],
-            'payload'        => $data['payload'] ?? null,
-        ]);
+        if (config('app.debug')) {
+            \Illuminate\Support\Facades\Log::debug('[CallController@signal] Relaying signal:', [
+                'sender_id'      => $currentUser->id,
+                'target_user_id' => $data['target_user_id'],
+                'room_id'        => $data['room_id'] ?? null,
+                'type'           => $data['type'],
+            ]);
+        }
 
         $signalEvent = new CallSignalEvent(
             $currentUser->id,
@@ -44,8 +44,6 @@ class CallController extends Controller
         );
 
         event($signalEvent);
-
-        \Illuminate\Support\Facades\Log::info('[CallController@signal] CallSignalEvent dispatched successfully.');
 
         return response()->json(['success' => true]);
     }
