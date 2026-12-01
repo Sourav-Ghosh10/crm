@@ -8,6 +8,8 @@ function callManagerComponent() {
         currentUserId: {{ auth()->id() ?? 'null' }},
         currentUserName: "{{ addslashes(auth()->user()->name ?? '') }}",
         isDebug: {{ config('app.debug') ? 'true' : 'false' }},
+        _initialized: false,
+        callSessionId: null,
         callState: 'idle', // 'idle', 'calling', 'ringing', 'connected'
         callType: 'audio', // 'audio' or 'video'
         roomId: null,
@@ -16,11 +18,15 @@ function callManagerComponent() {
         callerName: '',
         remoteUserName: '',
         isMinimized: false,
+        isFullScreen: false,
         isMuted: false,
         isCameraOn: true,
+        hasLocalCamera: false,
         isScreenSharing: false,
         isAccepting: false,
         remoteHasVideo: false,
+        remoteCameraOn: true,
+        remoteIsScreenSharing: false,
         mediaConnected: false,
         audioPlaybackBlocked: false,
         screenSender: null,
@@ -350,7 +356,8 @@ function callManagerComponent() {
         },
 
         init() {
-            if (!this.currentUserId) return;
+            if (!this.currentUserId || this._initialized) return;
+            this._initialized = true;
             console.log('[WebRTC CallManager] Initialized for user:', this.currentUserId, '(' + this.currentUserName + ')');
 
             this.processedSignalIds = new Set();
@@ -361,7 +368,50 @@ function callManagerComponent() {
                 this.handleIncomingSignal(event.detail);
             });
 
-            // 2. Attach Echo signaling listener directly to target user's private channel
+            // 2. Cross-tab synchronization: stop ringing in all tabs when answered/declined/ended in any tab
+            window.addEventListener('storage', (event) => {
+                if (event.key === 'crm_call_stop_ringing') {
+                    this.stopRingTone(false);
+                    if (this.callState === 'ringing') {
+                        this.resetCallState(false);
+                    }
+                }
+            });
+
+            // Sync native browser fullscreen exit (e.g. pressing Esc)
+            document.addEventListener('fullscreenchange', () => {
+                if (!document.fullscreenElement && this.isFullScreen) {
+                    this.isFullScreen = false;
+                }
+            });
+
+            // 3. Auto-cancel active/dialing calls if user refreshes or closes the tab
+            window.addEventListener('beforeunload', () => {
+                this.stopRingTone(false);
+                if (this.callState !== 'idle' && (this.targetUserId || this.callerId)) {
+                    const targetId = this.targetUserId || this.callerId;
+                    const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '{{ csrf_token() }}';
+                    try {
+                        fetch('{{ route('call.signal') }}', {
+                            method: 'POST',
+                            keepalive: true,
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'X-CSRF-TOKEN': csrfToken,
+                                'X-Requested-With': 'XMLHttpRequest'
+                            },
+                            body: JSON.stringify({
+                                target_user_id: targetId,
+                                room_id: this.roomId,
+                                type: 'call-ended',
+                                payload: { reason: 'page-unload' }
+                            })
+                        }).catch(() => {});
+                    } catch (e) {}
+                }
+            });
+
+            // 4. Attach Echo signaling listener directly to target user's private channel
             this.waitForEcho(() => {
                 const userChannelName = `App.Models.User.${this.currentUserId}`;
                 const userChannel = window.Echo.private(userChannelName);
@@ -409,26 +459,44 @@ function callManagerComponent() {
                 noiseSuppression: true,
                 autoGainControl: true
             };
-            try {
-                return await navigator.mediaDevices.getUserMedia({
-                    audio: audioConstraints,
-                    video: this.callType === 'video' ? { width: { ideal: 1280 }, height: { ideal: 720 } } : false
-                });
-            } catch (err) {
-                console.warn('[WebRTC CallManager] Advanced audio constraints failed, trying basic fallback:', err);
+
+            if (this.callType !== 'video') {
+                this.isCameraOn = false;
+                this.hasLocalCamera = false;
                 try {
-                    return await navigator.mediaDevices.getUserMedia({
-                        audio: true,
-                        video: this.callType === 'video' ? true : false
-                    });
-                } catch (err2) {
-                    if (this.callType === 'video') {
-                        console.warn('[WebRTC CallManager] Camera unavailable, falling back to audio-only:', err2);
-                        this.callType = 'audio';
-                        return await navigator.mediaDevices.getUserMedia({ audio: true });
-                    }
-                    throw err2;
+                    return await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+                } catch (err) {
+                    return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
                 }
+            }
+
+            // Video call: try HD 720p -> SD 480p -> basic video -> audio-only fallback (keeping callType = 'video')
+            const videoAttempts = [
+                { audio: audioConstraints, video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' } },
+                { audio: audioConstraints, video: { width: { ideal: 640 }, height: { ideal: 480 } } },
+                { audio: true, video: true }
+            ];
+
+            for (const constraints of videoAttempts) {
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                    const hasVideo = stream.getVideoTracks().length > 0;
+                    this.isCameraOn = hasVideo;
+                    this.hasLocalCamera = hasVideo;
+                    return stream;
+                } catch (err) {
+                    this.debugWarn('getUserMedia attempt failed, trying fallback:', err.name, err.message);
+                }
+            }
+
+            // Camera unavailable or busy (e.g. desktop without webcam): keep callType='video' so user can still see remote video
+            console.warn('[WebRTC CallManager] Camera unavailable, joining video call with microphone only.');
+            this.isCameraOn = false;
+            this.hasLocalCamera = false;
+            try {
+                return await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+            } catch (e) {
+                return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
             }
         },
 
@@ -449,6 +517,7 @@ function callManagerComponent() {
             this.remoteUserName = detail.targetUserName || 'User';
             this.callType = detail.callType || 'audio';
             this.roomId = detail.roomId || null;
+            this.callSessionId = 'cs_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
             this.callState = 'calling';
             this.isMinimized = false;
             this.durationSeconds = 0;
@@ -458,13 +527,19 @@ function callManagerComponent() {
                 this.localStream = await this.getLocalUserMedia();
                 this.logAudioTracks(this.localStream, 'Caller LocalStream');
 
+                if (this.callState !== 'calling') {
+                    return;
+                }
+
                 this.attachLocalVideo();
                 this.startRingTone('outgoing');
 
-                // Send call request signal to target user
+                // Send call request signal to target user with session ID and timestamp
                 await this.sendSignal('incoming-call', {
                     callType: this.callType,
                     roomId: this.roomId,
+                    callSessionId: this.callSessionId,
+                    sentAt: Date.now()
                 });
 
                 // Auto-timeout after 40 seconds if no answer
@@ -558,6 +633,13 @@ function callManagerComponent() {
 
             switch (type) {
                 case 'incoming-call':
+                    // Reject stale/delayed incoming-call signals older than 15 seconds
+                    const signalTimestamp = Number(payload.sentAt || data.sentAt || 0);
+                    if (signalTimestamp > 0 && Math.abs(Date.now() - signalTimestamp) > 15000) {
+                        this.debugWarn('⏭ Ignoring stale incoming-call signal (age ms):', Date.now() - signalTimestamp);
+                        return;
+                    }
+
                     if (this.callState !== 'idle') {
                         const currentPeerId = this.callerId || this.targetUserId;
                         if (currentPeerId && parseInt(currentPeerId) === parseInt(senderId)) {
@@ -573,8 +655,28 @@ function callManagerComponent() {
                     this.remoteUserName = this.callerName;
                     this.callType = payload.callType || 'audio';
                     this.roomId = data.roomId || payload.roomId || null;
+                    this.callSessionId = payload.callSessionId || null;
                     this.callState = 'ringing';
-                    this.startRingTone('incoming');
+
+                    // Verify with caller that they are genuinely in 'calling' state right now
+                    this.sendSignal('call-ringing-verify', {
+                        callSessionId: this.callSessionId
+                    }, senderId);
+
+                    // Delay audible ring slightly so any phantom-call auto-cancel resolves silently
+                    setTimeout(() => {
+                        if (this.callState === 'ringing' && parseInt(this.callerId) === parseInt(senderId)) {
+                            this.startRingTone('incoming');
+                        }
+                    }, 250);
+                    break;
+
+                case 'call-ringing-verify':
+                    // If receiver says they are ringing from us, but we are NOT actively calling them, cancel phantom call immediately
+                    if (this.callState !== 'calling' || parseInt(this.targetUserId) !== parseInt(senderId)) {
+                        this.debugWarn('Phantom call detected via call-ringing-verify — cancelling on peer:', senderId);
+                        this.sendSignal('call-ended', { reason: 'caller-not-calling' }, senderId);
+                    }
                     break;
 
                 case 'call-accepted':
@@ -582,7 +684,11 @@ function callManagerComponent() {
                         if (this.callTimeout) clearTimeout(this.callTimeout);
                         this.stopRingTone();
                         this.callState = 'connected';
+                        this.remoteCameraOn = (payload && typeof payload.cameraOn === 'boolean')
+                            ? payload.cameraOn
+                            : (this.callType === 'video');
                         this.startTimer();
+                        this.attachLocalVideo();
                         await this.setupPeerConnection();
                         
                         // Create WebRTC Offer with audio & video ready
@@ -595,7 +701,8 @@ function callManagerComponent() {
                         const localOffer = this.peerConnection.localDescription || offer;
                         this.logSdpAudioSection(localOffer, 'Caller Outgoing Offer');
                         await this.sendSignal('webrtc-offer', {
-                            sdp: { type: localOffer.type, sdp: localOffer.sdp }
+                            sdp: { type: localOffer.type, sdp: localOffer.sdp },
+                            cameraOn: this.isCameraOn
                         });
                     }
                     break;
@@ -621,12 +728,22 @@ function callManagerComponent() {
 
                 case 'webrtc-offer':
                     if (this.callState === 'connected' && this.peerConnection) {
+                        this.stopRingTone();
                         try {
                             const desc = this.normalizeSdp(payload.sdp, 'offer');
                             this.logSdpAudioSection(desc, 'Incoming Offer');
 
-                            if (payload.sharing === true) {
-                                this.remoteHasVideo = true;
+                            if (typeof payload.cameraOn === 'boolean') {
+                                this.remoteCameraOn = payload.cameraOn;
+                                if (payload.cameraOn) {
+                                    this.remoteHasVideo = true;
+                                }
+                            }
+                            if (typeof payload.sharing === 'boolean') {
+                                this.remoteIsScreenSharing = payload.sharing;
+                                if (payload.sharing) {
+                                    this.remoteHasVideo = true;
+                                }
                             }
 
                             if (this.peerConnection.signalingState !== 'stable') {
@@ -655,6 +772,7 @@ function callManagerComponent() {
 
                 case 'webrtc-answer':
                     if (this.callState === 'connected' && this.peerConnection) {
+                        this.stopRingTone();
                         try {
                             if (this.peerConnection.signalingState === 'have-local-offer') {
                                 const desc = this.normalizeSdp(payload.sdp, 'answer');
@@ -685,9 +803,21 @@ function callManagerComponent() {
                     }
                     break;
 
+                case 'camera-status':
+                    this.debugLog('Received camera-status:', payload);
+                    this.remoteCameraOn = !!payload.cameraOn;
+                    if (this.remoteCameraOn) {
+                        this.remoteHasVideo = true;
+                        this.attachAndPlayRemoteVideo();
+                    } else if (!this.remoteIsScreenSharing && this.callType !== 'video') {
+                        this.remoteHasVideo = false;
+                    }
+                    break;
+
                 case 'screen-share-status':
                     this.debugLog('Received screen-share-status:', payload);
-                    this.remoteHasVideo = (this.callType === 'video') || !!payload.sharing;
+                    this.remoteIsScreenSharing = !!payload.sharing;
+                    this.remoteHasVideo = this.remoteIsScreenSharing || (this.callType === 'video') || this.remoteCameraOn;
                     this.attachAndPlayRemoteVideo();
                     break;
 
@@ -711,6 +841,7 @@ function callManagerComponent() {
 
             this.stopRingTone();
             this.callState = 'connected';
+            this.remoteCameraOn = (this.callType === 'video');
             this.startTimer();
 
             try {
@@ -721,9 +852,11 @@ function callManagerComponent() {
                 this.attachLocalVideo();
                 await this.setupPeerConnection();
 
-                // Signal to caller that call is accepted
+                // Signal to caller that call is accepted along with local camera state
                 this.targetUserId = this.callerId;
-                await this.sendSignal('call-accepted', {});
+                await this.sendSignal('call-accepted', {
+                    cameraOn: this.isCameraOn
+                });
 
             } catch (err) {
                 console.error('[WebRTC CallManager] Error accessing media on accept:', err);
@@ -792,6 +925,7 @@ function callManagerComponent() {
                 track.onunmute = () => {
                     this.debugLog(`🔊 Remote ${track.kind} track unmuted (RTP packets flowing): id=${track.id}`);
                     this.mediaConnected = true;
+                    this.stopRingTone();
                     if (track.kind === 'audio') {
                         this.attachAndPlayRemoteAudio();
                     } else if (track.kind === 'video') {
@@ -834,6 +968,7 @@ function callManagerComponent() {
                 this.debugLog('🧊 ICE connection state:', iceState);
                 if (iceState === 'connected' || iceState === 'completed') {
                     this.mediaConnected = true;
+                    this.stopRingTone();
                     this.attachAndPlayRemoteAudio();
                     this.startRtpStatsMonitor();
                 } else if (iceState === 'failed') {
@@ -880,16 +1015,30 @@ function callManagerComponent() {
         },
 
         attachLocalVideo() {
-            this.$nextTick(() => {
+            const bindLocal = () => {
+                const activeLocalStream = this.isScreenSharing ? this.screenStream : this.localStream;
                 const localVideo = document.getElementById('localVideo');
-                if (localVideo && this.localStream) {
-                    localVideo.srcObject = this.localStream;
+                if (localVideo && activeLocalStream) {
+                    if (localVideo.srcObject !== activeLocalStream) {
+                        localVideo.srcObject = activeLocalStream;
+                    }
+                    localVideo.muted = true;
+                    const p = localVideo.play();
+                    if (p !== undefined) p.catch(() => {});
                 }
                 const outgoingLocalVideo = document.getElementById('outgoingLocalVideo');
                 if (outgoingLocalVideo && this.localStream) {
-                    outgoingLocalVideo.srcObject = this.localStream;
+                    if (outgoingLocalVideo.srcObject !== this.localStream) {
+                        outgoingLocalVideo.srcObject = this.localStream;
+                    }
+                    outgoingLocalVideo.muted = true;
+                    const p2 = outgoingLocalVideo.play();
+                    if (p2 !== undefined) p2.catch(() => {});
                 }
-            });
+            };
+            bindLocal();
+            this.$nextTick(bindLocal);
+            setTimeout(bindLocal, 120);
         },
 
         // ══════════════════════════════════════════════════════════════
@@ -904,12 +1053,58 @@ function callManagerComponent() {
             }
         },
 
-        toggleCamera() {
+        async toggleCamera() {
             if (!this.localStream) return;
-            const videoTracks = this.localStream.getVideoTracks();
+            const videoTracks = this.localStream.getVideoTracks().filter(t => t.readyState === 'live');
+
             if (videoTracks.length > 0) {
                 this.isCameraOn = !this.isCameraOn;
                 videoTracks[0].enabled = this.isCameraOn;
+                if (this.isCameraOn && !this.isScreenSharing) {
+                    this.attachLocalVideo();
+                }
+                await this.sendSignal('camera-status', { cameraOn: this.isCameraOn });
+                return;
+            }
+
+            // No active camera track yet (audio call upgraded mid-call, or started without camera)
+            try {
+                let camStream;
+                try {
+                    camStream = await navigator.mediaDevices.getUserMedia({
+                        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
+                        audio: false
+                    });
+                } catch (e) {
+                    camStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+                }
+
+                const camTrack = camStream.getVideoTracks()[0];
+                if (!camTrack) {
+                    alert('No camera was found on this device.');
+                    return;
+                }
+
+                this.localStream.addTrack(camTrack);
+                this.callType = 'video';
+                this.isCameraOn = true;
+                this.hasLocalCamera = true;
+
+                if (!this.isScreenSharing && this.peerConnection) {
+                    const existingVideoSender = this.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
+                    if (existingVideoSender) {
+                        await existingVideoSender.replaceTrack(camTrack);
+                    } else {
+                        this.peerConnection.addTrack(camTrack, this.localStream);
+                        await this.renegotiate({ cameraOn: true });
+                    }
+                }
+
+                this.attachLocalVideo();
+                await this.sendSignal('camera-status', { cameraOn: true });
+            } catch (err) {
+                console.error('[WebRTC CallManager] Unable to enable camera:', err);
+                alert('Unable to access camera. Please check browser permissions or make sure another app is not using it.');
             }
         },
 
@@ -942,27 +1137,21 @@ function callManagerComponent() {
                     };
 
                     // Update local PIP preview immediately
-                    this.$nextTick(() => {
-                        const localVideo = document.getElementById('localVideo');
-                        if (localVideo) {
-                            localVideo.srcObject = this.screenStream;
-                            localVideo.play().catch(() => {});
-                        }
-                    });
+                    this.attachLocalVideo();
 
-                    // Notify peer first so their video viewport is active
+                    // Notify peer first so their video viewport switches to screen share mode
                     await this.sendSignal('screen-share-status', { sharing: true });
 
                     if (this.peerConnection) {
                         const videoSender = this.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
                         if (videoSender) {
-                            this.debugLog('Replacing existing video track with screen track');
+                            this.debugLog('Replacing existing camera track with screen track (seamless swap)');
                             await videoSender.replaceTrack(screenTrack);
                         } else {
                             this.debugLog('Adding new screen track to peer connection');
                             this.screenSender = this.peerConnection.addTrack(screenTrack, this.screenStream);
+                            await this.renegotiate({ sharing: true });
                         }
-                        await this.renegotiate({ sharing: true });
                     }
 
                 } catch (err) {
@@ -993,23 +1182,26 @@ function callManagerComponent() {
                         this.debugWarn('Error removing screen track:', e);
                     }
                     this.screenSender = null;
-                    await this.renegotiate({ sharing: false });
-                } else if (this.callType === 'video' && this.localStream) {
-                    const videoTrack = this.localStream.getVideoTracks()[0];
+                    await this.renegotiate({ sharing: false, cameraOn: this.isCameraOn });
+                } else if (this.localStream) {
+                    const videoTrack = this.localStream.getVideoTracks().find(t => t.readyState === 'live');
                     const videoSender = this.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
                     if (videoSender && videoTrack) {
+                        videoTrack.enabled = this.isCameraOn;
                         await videoSender.replaceTrack(videoTrack);
                     }
                 }
             }
 
-            // Re-attach local camera stream if video call
-            this.$nextTick(() => {
-                const localVideo = document.getElementById('localVideo');
-                if (localVideo) {
-                    localVideo.srcObject = (this.callType === 'video' && this.localStream) ? this.localStream : null;
-                }
-            });
+            // Re-attach local camera stream if available
+            if (this.localStream && this.localStream.getVideoTracks().length > 0) {
+                this.attachLocalVideo();
+            } else {
+                this.$nextTick(() => {
+                    const localVideo = document.getElementById('localVideo');
+                    if (localVideo) localVideo.srcObject = null;
+                });
+            }
 
             if (wasSharing) {
                 await this.sendSignal('screen-share-status', { sharing: false });
@@ -1031,12 +1223,13 @@ function callManagerComponent() {
             this.resetCallState();
         },
 
-        resetCallState() {
+        resetCallState(broadcastToTabs = true) {
             if (this.callTimeout) clearTimeout(this.callTimeout);
             this.stopTimer();
-            this.stopRingTone();
+            this.stopRingTone(broadcastToTabs);
             this.stopRtpStatsMonitor();
             this.isAccepting = false;
+            this.callSessionId = null;
 
             // Disconnect Web Audio fallback source if connected
             if (this.remoteAudioSourceNode) {
@@ -1080,6 +1273,10 @@ function callManagerComponent() {
                 remoteAudio.pause();
             }
 
+            if (document.fullscreenElement) {
+                try { document.exitFullscreen().catch(() => {}); } catch (e) {}
+            }
+
             this.callState = 'idle';
             this.targetUserId = null;
             this.callerId = null;
@@ -1087,14 +1284,44 @@ function callManagerComponent() {
             this.remoteAudioStream = null;
             this.screenSender = null;
             this.remoteHasVideo = false;
+            this.remoteCameraOn = true;
+            this.remoteIsScreenSharing = false;
             this.mediaConnected = false;
             this.audioPlaybackBlocked = false;
             this.iceCandidateQueue = [];
             this.isMinimized = false;
+            this.isFullScreen = false;
             this.isMuted = false;
             this.isCameraOn = true;
+            this.hasLocalCamera = false;
             this.isScreenSharing = false;
             this.durationSeconds = 0;
+        },
+
+        toggleFullScreen() {
+            const container = document.getElementById('crmConnectedCallContainer');
+            if (!this.isFullScreen) {
+                this.isMinimized = false;
+                this.isFullScreen = true;
+                if (container && container.requestFullscreen) {
+                    container.requestFullscreen().catch(() => {});
+                }
+            } else {
+                this.isFullScreen = false;
+                if (document.fullscreenElement && document.exitFullscreen) {
+                    document.exitFullscreen().catch(() => {});
+                }
+            }
+        },
+
+        toggleMinimize() {
+            if (this.isFullScreen) {
+                this.isFullScreen = false;
+                if (document.fullscreenElement && document.exitFullscreen) {
+                    document.exitFullscreen().catch(() => {});
+                }
+            }
+            this.isMinimized = !this.isMinimized;
         },
 
         // ══════════════════════════════════════════════════════════════
@@ -1176,13 +1403,24 @@ function callManagerComponent() {
         // WEB AUDIO SYNTHESIZED RINGTONES (No external mp3 required)
         // ══════════════════════════════════════════════════════════════
         startRingTone(mode = 'incoming') {
-            this.stopRingTone();
+            this.stopRingTone(false);
+            if (this.callState !== 'calling' && this.callState !== 'ringing') {
+                return;
+            }
             try {
                 const AudioCtx = window.AudioContext || window.webkitAudioContext;
-                this.audioContext = new AudioCtx();
+                const ctx = new AudioCtx();
+                this.audioContext = ctx;
+
+                window.__crmRingtoneContexts = window.__crmRingtoneContexts || [];
+                window.__crmRingtoneContexts.push(ctx);
 
                 const playTone = () => {
-                    if (!this.audioContext) return;
+                    // Self-terminate immediately if call is already connected or idle
+                    if (!this.audioContext || (this.callState !== 'calling' && this.callState !== 'ringing') || this.mediaConnected) {
+                        this.stopRingTone(false);
+                        return;
+                    }
                     const osc1 = this.audioContext.createOscillator();
                     const osc2 = this.audioContext.createOscillator();
                     const gain = this.audioContext.createGain();
@@ -1215,23 +1453,44 @@ function callManagerComponent() {
                 };
 
                 playTone();
-                this.ringtoneInterval = setInterval(playTone, mode === 'incoming' ? 2500 : 3500);
+                const intervalId = setInterval(playTone, mode === 'incoming' ? 2500 : 3500);
+                this.ringtoneInterval = intervalId;
+
+                window.__crmRingtoneIntervals = window.__crmRingtoneIntervals || [];
+                window.__crmRingtoneIntervals.push(intervalId);
 
             } catch (e) {
                 console.warn('[WebAudio] Synthesizer not allowed before user gesture:', e);
             }
         },
 
-        stopRingTone() {
+        stopRingTone(broadcastToTabs = true) {
             if (this.ringtoneInterval) {
                 clearInterval(this.ringtoneInterval);
                 this.ringtoneInterval = null;
+            }
+            if (Array.isArray(window.__crmRingtoneIntervals)) {
+                window.__crmRingtoneIntervals.forEach(id => {
+                    try { clearInterval(id); } catch (e) {}
+                });
+                window.__crmRingtoneIntervals = [];
             }
             if (this.audioContext) {
                 try {
                     this.audioContext.close();
                 } catch (e) {}
                 this.audioContext = null;
+            }
+            if (Array.isArray(window.__crmRingtoneContexts)) {
+                window.__crmRingtoneContexts.forEach(ctx => {
+                    try { if (ctx && ctx.state !== 'closed') ctx.close(); } catch (e) {}
+                });
+                window.__crmRingtoneContexts = [];
+            }
+            if (broadcastToTabs) {
+                try {
+                    localStorage.setItem('crm_call_stop_ringing', Date.now().toString());
+                } catch (e) {}
             }
         }
     };
@@ -1497,8 +1756,32 @@ document.addEventListener('alpine:init', () => {
     height: 520px !important;
     max-height: 85vh !important;
     font-family: inherit !important;
-    transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1) !important;
+    transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1) !important;
     box-sizing: border-box !important;
+}
+
+.crm-connected-container.crm-screen-active {
+    width: 1000px !important;
+    max-width: 94vw !important;
+    height: 680px !important;
+    max-height: 88vh !important;
+}
+
+.crm-connected-container.crm-fullscreen {
+    top: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
+    transform: none !important;
+    width: 100vw !important;
+    max-width: 100vw !important;
+    height: 100vh !important;
+    max-height: 100vh !important;
+}
+
+.crm-connected-container.crm-fullscreen .crm-connected-window {
+    border-radius: 0 !important;
+    border: none !important;
 }
 
 .crm-connected-container.crm-minimized {
@@ -1508,7 +1791,9 @@ document.addEventListener('alpine:init', () => {
     right: 24px !important;
     transform: none !important;
     width: 320px !important;
+    max-width: 92vw !important;
     height: auto !important;
+    max-height: none !important;
 }
 
 .crm-connected-window {
@@ -1537,6 +1822,12 @@ document.addEventListener('alpine:init', () => {
     display: flex !important;
     align-items: center !important;
     gap: 10px !important;
+}
+
+.crm-header-right {
+    display: flex !important;
+    align-items: center !important;
+    gap: 6px !important;
 }
 
 .crm-live-dot {
@@ -1569,9 +1860,10 @@ document.addEventListener('alpine:init', () => {
     padding: 6px !important;
     border-radius: 8px !important;
     cursor: pointer !important;
-    display: flex !important;
+    display: flex;
     align-items: center !important;
     justify-content: center !important;
+    transition: color 0.15s ease, background-color 0.15s ease !important;
 }
 .crm-icon-btn:hover {
     color: #ffffff !important;
@@ -1580,10 +1872,11 @@ document.addEventListener('alpine:init', () => {
 
 .crm-media-body {
     flex: 1 !important;
+    min-height: 0 !important;
     position: relative !important;
     background: #020617 !important;
     overflow: hidden !important;
-    display: flex !important;
+    display: flex;
     align-items: center !important;
     justify-content: center !important;
 }
@@ -1598,21 +1891,22 @@ document.addEventListener('alpine:init', () => {
 .crm-video-feed {
     width: 100% !important;
     height: 100% !important;
-    object-fit: cover !important;
-    display: block !important;
+    object-fit: contain;
+    display: block;
 }
 
 .crm-pip-box {
     position: absolute !important;
     bottom: 16px !important;
     right: 16px !important;
-    width: 140px !important;
-    height: 100px !important;
+    width: 160px !important;
+    height: 108px !important;
     border-radius: 14px !important;
     overflow: hidden !important;
     border: 2px solid #475569 !important;
     background: #0f172a !important;
     box-shadow: 0 10px 25px rgba(0,0,0,0.6) !important;
+    z-index: 10 !important;
 }
 
 .crm-pip-label {
@@ -1630,11 +1924,51 @@ document.addEventListener('alpine:init', () => {
 .crm-audio-viewport {
     width: 100% !important;
     height: 100% !important;
-    display: flex !important;
+    display: flex;
     flex-direction: column !important;
     align-items: center !important;
     justify-content: center !important;
     padding: 24px !important;
+}
+
+.crm-remote-camera-off {
+    position: absolute !important;
+    inset: 0 !important;
+    background: #020617 !important;
+    display: flex;
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    text-align: center !important;
+    padding: 24px !important;
+    z-index: 5 !important;
+    pointer-events: none !important;
+}
+
+.crm-pip-camera-off {
+    width: 100% !important;
+    height: 100% !important;
+    display: flex;
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    background: #1e293b !important;
+    color: #94a3b8 !important;
+    gap: 4px !important;
+}
+
+.crm-autoplay-banner {
+    background: #f59e0b !important;
+    color: #0f172a !important;
+    padding: 8px 14px !important;
+    font-size: 12px !important;
+    font-weight: 700 !important;
+    text-align: center !important;
+    cursor: pointer !important;
+    display: flex;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 8px !important;
 }
 
 .crm-avatar-audio-box {
@@ -1687,7 +2021,7 @@ document.addEventListener('alpine:init', () => {
     border: 1px solid #334155 !important;
     color: #f1f5f9 !important;
     cursor: pointer !important;
-    display: flex !important;
+    display: flex;
     align-items: center !important;
     justify-content: center !important;
     transition: all 0.15s ease !important;
@@ -1727,7 +2061,6 @@ document.addEventListener('alpine:init', () => {
 <!-- HTML MARKUP FOR CALL OVERLAYS                                 -->
 <!-- ══════════════════════════════════════════════════════════════ -->
 <div x-data="callManagerComponent()" 
-     x-init="init()"
      @start-call.window="startCall($event.detail)"
      class="crm-call-root">
 
@@ -1839,11 +2172,16 @@ document.addEventListener('alpine:init', () => {
     <!-- ═══════════════════════════════════════════════════════════ -->
     <!-- 3. ACTIVE CONNECTED CALL WINDOW (BOTH PEERS)                -->
     <!-- ═══════════════════════════════════════════════════════════ -->
-    <div x-cloak
+    <div id="crmConnectedCallContainer"
+         x-cloak
          style="display: none;"
          x-show="callState === 'connected'" 
          class="crm-connected-container"
-         :class="isMinimized ? 'crm-minimized' : ''">
+         :class="{
+             'crm-minimized': isMinimized,
+             'crm-fullscreen': isFullScreen && !isMinimized,
+             'crm-screen-active': !isMinimized && !isFullScreen && (callType === 'video' || isScreenSharing || remoteHasVideo)
+         }">
 
         <div class="crm-connected-window">
             
@@ -1855,8 +2193,20 @@ document.addEventListener('alpine:init', () => {
                     <span class="crm-header-timer" x-text="mediaConnected ? formattedDuration : 'Connecting...'"></span>
                 </div>
                 <div class="crm-header-right">
-                    <!-- Minimize / Expand -->
-                    <button type="button" @click="isMinimized = !isMinimized" class="crm-icon-btn" :title="isMinimized ? 'Maximize' : 'Minimize'">
+                    <!-- Full Screen / Exit Full Screen -->
+                    <button type="button" @click="toggleFullScreen()" class="crm-icon-btn" :title="isFullScreen ? 'Exit Full Screen' : 'Full Screen'">
+                        <!-- Enter Full Screen Icon -->
+                        <svg width="17" height="17" fill="none" stroke="currentColor" viewBox="0 0 24 24" x-show="!isFullScreen">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"/>
+                        </svg>
+                        <!-- Exit Full Screen Icon -->
+                        <svg x-cloak width="17" height="17" fill="none" stroke="currentColor" viewBox="0 0 24 24" x-show="isFullScreen">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>
+                        </svg>
+                    </button>
+
+                    <!-- Minimize / Restore -->
+                    <button type="button" @click="toggleMinimize()" class="crm-icon-btn" :title="isMinimized ? 'Restore Window' : 'Minimize Window'">
                         <svg width="18" height="18" fill="none" stroke="currentColor" viewBox="0 0 24 24" x-show="!isMinimized">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/>
                         </svg>
@@ -1868,8 +2218,7 @@ document.addEventListener('alpine:init', () => {
             </div>
 
             <!-- Autoplay Blocked Recovery Banner -->
-            <div x-cloak x-show="audioPlaybackBlocked" @click="resumeBlockedAudio()"
-                 style="background: #f59e0b; color: #0f172a; padding: 8px 14px; font-size: 12px; font-weight: 700; text-align: center; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px;">
+            <div x-cloak x-show="audioPlaybackBlocked" @click="resumeBlockedAudio()" class="crm-autoplay-banner">
                 <span>🔇 Browser blocked call audio — Click here to enable sound</span>
             </div>
 
@@ -1877,13 +2226,49 @@ document.addEventListener('alpine:init', () => {
             <div class="crm-media-body" x-show="!isMinimized">
                 
                 <!-- Video Call OR Screen Sharing Viewport (Always mounted via x-show so #remoteVideo is never null) -->
-                <div class="crm-video-viewport" x-show="callType === 'video' || isScreenSharing || remoteHasVideo">
+                <div class="crm-video-viewport"
+                     x-show="callType === 'video' || isScreenSharing || remoteHasVideo"
+                     @dblclick="toggleFullScreen()"
+                     title="Double-click to toggle full screen">
                     <!-- Remote Video / Screen Feed -->
-                    <video id="remoteVideo" autoplay playsinline muted class="crm-video-feed" style="width: 100%; height: 100%; object-fit: contain; background: #000;"></video>
+                    <video id="remoteVideo"
+                           autoplay
+                           playsinline
+                           muted
+                           class="crm-video-feed"
+                           :style="remoteIsScreenSharing ? 'width: 100%; height: 100%; object-fit: contain; background: #000;' : 'width: 100%; height: 100%; object-fit: cover; background: #000;'"></video>
+
+                    <!-- Remote Camera Off / Audio-Only Peer Placeholder -->
+                    <div x-cloak
+                         x-show="!remoteIsScreenSharing && (!remoteHasVideo || !remoteCameraOn)"
+                         class="crm-remote-camera-off">
+                        <div class="crm-avatar-audio-box">
+                            <div class="crm-avatar-audio">
+                                <span x-text="remoteUserName ? remoteUserName.charAt(0).toUpperCase() : 'U'"></span>
+                            </div>
+                            <div class="crm-pulse-circle"></div>
+                        </div>
+                        <h3 class="crm-calling-target" style="margin-top: 16px;" x-text="remoteUserName"></h3>
+                        <p class="crm-calling-subtext" style="margin-bottom: 0; color: #94a3b8;" x-text="!mediaConnected ? 'Connecting video...' : 'Camera is off'"></p>
+                    </div>
 
                     <!-- Local Video / Screen PIP -->
                     <div class="crm-pip-box" x-show="callType === 'video' || isScreenSharing">
-                        <video id="localVideo" autoplay playsinline muted class="crm-video-feed" :style="isScreenSharing ? 'object-fit: contain; transform: none;' : 'object-fit: cover; transform: scaleX(-1);'"></video>
+                        <video id="localVideo"
+                               autoplay
+                               playsinline
+                               muted
+                               x-show="isScreenSharing || isCameraOn"
+                               class="crm-video-feed"
+                               :style="isScreenSharing ? 'object-fit: contain; transform: none;' : 'object-fit: cover; transform: scaleX(-1);'"></video>
+                        <div x-cloak
+                             x-show="!isScreenSharing && !isCameraOn"
+                             class="crm-pip-camera-off">
+                            <svg width="24" height="24" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636"/>
+                            </svg>
+                            <span style="font-size: 10px; font-weight: 600;">Camera Off</span>
+                        </div>
                         <span class="crm-pip-label" x-text="isScreenSharing ? 'Your Screen' : 'You'"></span>
                     </div>
                 </div>
@@ -1918,10 +2303,10 @@ document.addEventListener('alpine:init', () => {
                     </svg>
                 </button>
 
-                <!-- Toggle Camera Button (Video Call only) -->
-                <button type="button" x-cloak x-show="callType === 'video'" @click="toggleCamera()" 
+                <!-- Toggle Camera Button (Works in Video Calls & upgrades Audio Calls to Video) -->
+                <button type="button" @click="toggleCamera()" 
                         class="crm-ctrl-btn" 
-                        :class="!isCameraOn ? 'crm-ctrl-btn-active' : ''"
+                        :class="callType === 'video' && !isCameraOn ? 'crm-ctrl-btn-active' : ''"
                         :title="isCameraOn ? 'Turn Off Camera' : 'Turn On Camera'">
                     <svg width="20" height="20" fill="none" stroke="currentColor" viewBox="0 0 24 24" x-show="isCameraOn">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"/>

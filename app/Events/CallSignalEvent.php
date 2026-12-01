@@ -20,6 +20,7 @@ class CallSignalEvent implements ShouldBroadcastNow
     public $roomId;
     public $type;
     public $payload;
+    public $sentAt;
 
     /**
      * Create a new event instance.
@@ -33,6 +34,7 @@ class CallSignalEvent implements ShouldBroadcastNow
         $this->roomId = $roomId;
         $this->type = $type;
         $this->payload = $payload;
+        $this->sentAt = (int) round(microtime(true) * 1000);
     }
 
     /**
@@ -67,6 +69,7 @@ class CallSignalEvent implements ShouldBroadcastNow
             'roomId' => $this->roomId,
             'type' => $this->type,
             'payload' => $this->payload,
+            'sentAt' => $this->sentAt,
         ];
     }
 }
