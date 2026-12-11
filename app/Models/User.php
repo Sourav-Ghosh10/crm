@@ -85,6 +85,22 @@ class User extends Authenticatable
     }
 
     /**
+     * Check if user can access the Clients section (Admins + non-development Sales Team).
+     */
+    public function canAccessClientsSection(): bool
+    {
+        return $this->isAdmin() || !$this->isDevelopmentTeam();
+    }
+
+    /**
+     * Check if user can access the Project Management section (Admins + Development Team).
+     */
+    public function canAccessProjectManagementSection(): bool
+    {
+        return $this->isAdmin() || $this->isDevelopmentTeam();
+    }
+
+    /**
      * Check if user is Agent
      */
     public function isAgent(): bool

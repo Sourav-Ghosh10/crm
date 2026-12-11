@@ -20,6 +20,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->alias([
             'role' => \App\Http\Middleware\RoleMiddleware::class,
             'permission' => \App\Http\Middleware\CheckPermission::class,
+            'team.access' => \App\Http\Middleware\EnsureTeamAccess::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {

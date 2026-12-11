@@ -26,8 +26,8 @@ class DashboardController extends Controller
         $isBA = $user->hasRole('business-analytics');
         $isDevTeam = $user->isDevelopmentTeam();
 
-        // If Project Manager, Team Lead, UI/UX Designer, Web Designer, Business Analytics, or Development Team member, show the projects-focused dashboard
-        if ($isPM || $isTLOrDesigner || $isBA || $isDevTeam) {
+        // If user can access Project Management and holds a PM/Dev role (or Development Team flag), show projects-focused dashboard
+        if ($user->canAccessProjectManagementSection() && ($isPM || $isTLOrDesigner || $isBA || $isDevTeam)) {
             $restrictToAssigned = ($isPM || $isTLOrDesigner || $isDevTeam) && !$isBA && !$user->isAdmin();
 
             $stats = $this->getProjectDashboardStats($user, $restrictToAssigned);

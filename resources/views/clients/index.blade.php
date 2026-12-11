@@ -30,8 +30,9 @@
 
     <!-- Search & Filters -->
     <div class="bg-white dark:bg-slate-800 rounded-2xl p-6 shadow-sm border border-gray-100 dark:border-slate-700 mb-6">
-        <div class="flex flex-col md:flex-row gap-4">
-            <div class="flex-1 relative">
+        <div class="flex flex-col lg:flex-row lg:items-center gap-3 flex-wrap">
+            <!-- Keyword Search -->
+            <div class="flex-1 min-w-[240px] relative">
                 <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
                     <svg class="h-5 w-5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -52,6 +53,8 @@
                     </svg>
                 </div>
             </div>
+
+            <!-- Status Filter -->
             <select id="status-filter"
                 class="px-4 py-2.5 bg-gray-50 dark:bg-slate-700 border-0 rounded-xl text-sm text-gray-700 dark:text-gray-300 focus:ring-2 focus:ring-indigo-500">
                 <option value="">All Status</option>
@@ -59,12 +62,42 @@
                     <option value="{{ $value }}" {{ $status == $value ? 'selected' : '' }}>{{ $label }}</option>
                 @endforeach
             </select>
-            @if($search || $status)
-                <a href="{{ route('clients.index') }}"
-                    class="px-5 py-2.5 bg-gray-100 dark:bg-slate-700 text-gray-700 dark:text-gray-300 rounded-xl text-sm font-medium hover:bg-gray-200 dark:hover:bg-slate-600 transition-colors">
-                    Clear
-                </a>
+
+            <!-- Assigned To Filter -->
+            @if($isManagement)
+                <select id="assigned-filter"
+                    class="px-4 py-2.5 bg-gray-50 dark:bg-slate-700 border-0 rounded-xl text-sm text-gray-700 dark:text-gray-300 focus:ring-2 focus:ring-indigo-500">
+                    <option value="">All Assigned To</option>
+                    <option value="unassigned" {{ $assignedTo === 'unassigned' ? 'selected' : '' }}>Unassigned</option>
+                    @foreach($agents as $agent)
+                        <option value="{{ $agent->id }}" {{ (string) $assignedTo === (string) $agent->id ? 'selected' : '' }}>
+                            {{ $agent->name }}
+                        </option>
+                    @endforeach
+                </select>
             @endif
+
+            <!-- Created Date Range Filter -->
+            <div class="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+                <div class="flex items-center gap-1.5 bg-gray-50 dark:bg-slate-700 rounded-xl px-3 py-1.5">
+                    <span class="text-xs font-medium text-gray-400 dark:text-slate-400">From</span>
+                    <input type="date" id="date-from" value="{{ $dateFrom }}" aria-label="Created From Date"
+                        class="bg-transparent border-0 p-1 text-sm text-gray-700 dark:text-gray-300 focus:ring-0 dark:[color-scheme:dark]">
+                </div>
+                <span class="text-xs text-gray-400 dark:text-slate-500 hidden sm:inline">–</span>
+                <div class="flex items-center gap-1.5 bg-gray-50 dark:bg-slate-700 rounded-xl px-3 py-1.5">
+                    <span class="text-xs font-medium text-gray-400 dark:text-slate-400">To</span>
+                    <input type="date" id="date-to" value="{{ $dateTo }}" aria-label="Created To Date"
+                        class="bg-transparent border-0 p-1 text-sm text-gray-700 dark:text-gray-300 focus:ring-0 dark:[color-scheme:dark]">
+                </div>
+            </div>
+
+            <!-- Clear Filters Button -->
+            <a id="clear-filters-btn"
+                href="{{ route('clients.index', $filter ? ['filter' => $filter] : []) }}"
+                class="{{ ($search || $status || $assignedTo || $dateFrom || $dateTo) ? '' : 'hidden' }} px-4 py-2.5 bg-gray-100 dark:bg-slate-700 text-gray-700 dark:text-gray-300 rounded-xl text-sm font-medium hover:bg-gray-200 dark:hover:bg-slate-600 transition-colors text-center">
+                Clear
+            </a>
         </div>
     </div>
 
@@ -255,7 +288,7 @@
         </div>
 
         @if($clients->hasPages())
-            <div class="px-6 py-4 border-t border-gray-100 dark:border-slate-700">
+            <div id="clients-pagination" class="px-6 py-4 border-t border-gray-100 dark:border-slate-700">
                 {{ $clients->links() }}
             </div>
         @endif
@@ -265,15 +298,43 @@
         document.addEventListener('DOMContentLoaded', function () {
             const searchInput = document.getElementById('search-input');
             const statusFilter = document.getElementById('status-filter');
+            const assignedFilter = document.getElementById('assigned-filter');
+            const dateFromInput = document.getElementById('date-from');
+            const dateToInput = document.getElementById('date-to');
+            const clearFiltersBtn = document.getElementById('clear-filters-btn');
+            const paginationContainer = document.getElementById('clients-pagination');
             const searchLoading = document.getElementById('search-loading');
             const tableBody = document.getElementById('clients-table-body');
+            const clientsBaseUrl = '{{ rtrim(url("clients"), "/") }}';
 
             let debounceTimer;
 
+            function syncClearButtonAndUrl(search, status, assignedTo, dateFrom, dateTo, filter) {
+                const hasActiveFilters = Boolean(search || status || assignedTo || dateFrom || dateTo);
+                if (clearFiltersBtn) {
+                    clearFiltersBtn.classList.toggle('hidden', !hasActiveFilters);
+                }
+
+                const pageUrl = new URL(window.location.href);
+                ['search', 'status', 'assigned_to', 'date_from', 'date_to', 'page'].forEach(k => pageUrl.searchParams.delete(k));
+                if (filter) pageUrl.searchParams.set('filter', filter);
+                if (search) pageUrl.searchParams.set('search', search);
+                if (status) pageUrl.searchParams.set('status', status);
+                if (assignedTo) pageUrl.searchParams.set('assigned_to', assignedTo);
+                if (dateFrom) pageUrl.searchParams.set('date_from', dateFrom);
+                if (dateTo) pageUrl.searchParams.set('date_to', dateTo);
+                window.history.replaceState({}, '', pageUrl.toString());
+            }
+
             function performSearch() {
-                const search = searchInput.value;
-                const status = statusFilter.value;
+                const search = searchInput ? searchInput.value.trim() : '';
+                const status = statusFilter ? statusFilter.value : '';
+                const assignedTo = assignedFilter ? assignedFilter.value : '';
+                const dateFrom = dateFromInput ? dateFromInput.value : '';
+                const dateTo = dateToInput ? dateToInput.value : '';
                 const filter = '{{ $filter }}';
+
+                syncClearButtonAndUrl(search, status, assignedTo, dateFrom, dateTo, filter);
 
                 // Show loading indicator
                 searchLoading.classList.remove('hidden');
@@ -282,6 +343,9 @@
                 const url = new URL('{{ route("clients.search") }}', window.location.origin);
                 if (search) url.searchParams.append('search', search);
                 if (status) url.searchParams.append('status', status);
+                if (assignedTo) url.searchParams.append('assigned_to', assignedTo);
+                if (dateFrom) url.searchParams.append('date_from', dateFrom);
+                if (dateTo) url.searchParams.append('date_to', dateTo);
                 if (filter) url.searchParams.append('filter', filter);
 
                 fetch(url.toString(), {
@@ -294,6 +358,9 @@
                     .then(data => {
                         if (data.success) {
                             updateTable(data.clients);
+                            if (paginationContainer) {
+                                paginationContainer.classList.add('hidden');
+                            }
                         }
                     })
                     .catch(error => {
@@ -364,7 +431,7 @@
                                 ${isDeletedView 
                                 ? `
                                 <div class="flex items-center gap-2">
-                                    <form method="POST" action="<?= env("PROJECT_PATH") ?>/clients/${client.id}/restore" class="inline">
+                                    <form method="POST" action="${clientsBaseUrl}/${client.id}/restore" class="inline">
                                         <input type="hidden" name="_token" value="{{ csrf_token() }}">
                                         <button type="submit" class="px-3 py-1.5 bg-indigo-50 dark:bg-indigo-900/20 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-900/40 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1" title="Restore Client">
                                             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -373,7 +440,7 @@
                                             Restore
                                         </button>
                                     </form>
-                                    <form method="POST" action="<?= env("PROJECT_PATH") ?>/clients/${client.id}/force-delete" class="inline">
+                                    <form method="POST" action="${clientsBaseUrl}/${client.id}/force-delete" class="inline">
                                         <input type="hidden" name="_token" value="{{ csrf_token() }}">
                                         <input type="hidden" name="_method" value="DELETE">
                                         <button type="submit" class="px-3 py-1.5 bg-red-50 dark:bg-red-950/20 text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-950/40 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1" title="Delete Permanently" onclick="return confirm('Are you sure you want to permanently delete this client? This action is irreversible!')">
@@ -386,28 +453,28 @@
                                 </div>
                                 `
                                 : `
-                                <a href="<?= env("PROJECT_PATH") ?>/clients/${client.id}/call-logs" class="p-2 text-blue-600 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-lg transition-colors" title="View Call History">
+                                <a href="${clientsBaseUrl}/${client.id}/call-logs" class="p-2 text-blue-600 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-lg transition-colors" title="View Call History">
                                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01"></path>
                                     </svg>
                                 </a>
-                                <a href="<?= env("PROJECT_PATH") ?>/clients/${client.id}/call-logs/create" class="p-2 text-green-600 hover:text-green-700 dark:hover:text-green-400 hover:bg-green-50 dark:hover:bg-green-900/20 rounded-lg transition-colors" title="Add Call Log">
+                                <a href="${clientsBaseUrl}/${client.id}/call-logs/create" class="p-2 text-green-600 hover:text-green-700 dark:hover:text-green-400 hover:bg-green-50 dark:hover:bg-green-900/20 rounded-lg transition-colors" title="Add Call Log">
                                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z"></path>
                                     </svg>
                                 </a>
-                                <a href="<?= env("PROJECT_PATH") ?>/clients/${client.id}" class="p-2 text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors" title="View">
+                                <a href="${clientsBaseUrl}/${client.id}" class="p-2 text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors" title="View">
                                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path>
                                     </svg>
                                 </a>
-                                <a href="<?= env("PROJECT_PATH") ?>/clients/${client.id}/edit" class="p-2 text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors" title="Edit">
+                                <a href="${clientsBaseUrl}/${client.id}/edit" class="p-2 text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors" title="Edit">
                                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"></path>
                                     </svg>
                                 </a>
-                                <form method="POST" action="<?= env("PROJECT_PATH") ?>/clients/${client.id}" class="inline">
+                                <form method="POST" action="${clientsBaseUrl}/${client.id}" class="inline">
                                     <input type="hidden" name="_token" value="{{ csrf_token() }}">
                                     <input type="hidden" name="_method" value="DELETE">
                                     <button type="submit" class="p-2 text-gray-400 hover:text-red-600 dark:hover:text-red-400 transition-colors" title="Delete" onclick="return confirm('Are you sure you want to delete this client?')">
@@ -431,8 +498,13 @@
                 debounceTimer = setTimeout(performSearch, 300);
             });
 
-            // Search on status change
+            // Trigger search on Status, Assigned To, or Date Range changes
             statusFilter.addEventListener('change', performSearch);
+            if (assignedFilter) {
+                assignedFilter.addEventListener('change', performSearch);
+            }
+            dateFromInput.addEventListener('change', performSearch);
+            dateToInput.addEventListener('change', performSearch);
         });
     </script>
 </x-app-layout>

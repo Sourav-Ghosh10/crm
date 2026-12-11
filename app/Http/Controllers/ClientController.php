@@ -19,35 +19,30 @@ class ClientController extends Controller
         $search = $request->input('search', '');
         $status = $request->input('status', '');
         $filter = $request->input('filter', '');
-        
-        $clients = Client::with(['agent', 'creator'])
-            ->when($filter === 'deleted' && $isManagement, function ($query) {
-                return $query->onlyTrashed();
-            })
-            ->when($filter === 'active', function ($query) {
-                return $query->whereIn('status', ['New', 'Follow-up', 'In Progress']);
-            })
-            ->when(!$isManagement, function ($query) use ($user) {
-                return $query->where('agent_id', $user->id);
-            })
-            ->when($search, function ($query) use ($search) {
-                $query->where(function ($q) use ($search) {
-                    $q->where('full_name', 'like', "%{$search}%")
-                      ->orWhere('email', 'like', "%{$search}%")
-                      ->orWhere('phone', 'like', "%{$search}%")
-                      ->orWhere('customer_number', 'like', "%{$search}%")
-                      ->orWhere('company_name', 'like', "%{$search}%");
-                });
-            })
-            ->when($status, function ($query) use ($status) {
-                $query->where('status', $status);
-            })
+        $assignedTo = $request->input('assigned_to', '');
+        $dateFrom = $request->input('date_from', '');
+        $dateTo = $request->input('date_to', '');
+
+        $clients = $this->buildFilteredClientsQuery($request, $user, $isManagement)
             ->latest()
-            ->paginate(10);
+            ->paginate(10)
+            ->withQueryString();
 
         $statuses = Client::getStatuses();
-        
-        return view('clients.index', compact('clients', 'search', 'status', 'statuses', 'filter'));
+        $agents = $isManagement ? $this->getAssignableFilterUsers() : collect();
+
+        return view('clients.index', compact(
+            'clients',
+            'search',
+            'status',
+            'statuses',
+            'filter',
+            'assignedTo',
+            'dateFrom',
+            'dateTo',
+            'agents',
+            'isManagement'
+        ));
     }
 
     /**
@@ -241,11 +236,35 @@ class ClientController extends Controller
     {
         $user = Auth::user();
         $isManagement = $user->isManagement();
-        $search = $request->get('search', '');
-        $status = $request->get('status', '');
-        $filter = $request->get('filter', '');
-        
-        $clients = Client::with(['agent', 'creator'])
+
+        $clients = $this->buildFilteredClientsQuery($request, $user, $isManagement)
+            ->latest()
+            ->limit(50)
+            ->get();
+
+        return response()->json([
+            'success' => true,
+            'clients' => $clients,
+            'count' => $clients->count()
+        ]);
+    }
+
+    /**
+     * Build the shared filtered query for clients index and AJAX search.
+     */
+    protected function buildFilteredClientsQuery(Request $request, User $user, bool $isManagement)
+    {
+        $search = trim((string) $request->input('search', ''));
+        $status = (string) $request->input('status', '');
+        $filter = (string) $request->input('filter', '');
+        $assignedTo = (string) $request->input('assigned_to', '');
+        $dateFrom = (string) $request->input('date_from', '');
+        $dateTo = (string) $request->input('date_to', '');
+
+        $validDateFrom = preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateFrom) ? $dateFrom : null;
+        $validDateTo = preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateTo) ? $dateTo : null;
+
+        return Client::with(['agent', 'creator'])
             ->when($filter === 'deleted' && $isManagement, function ($query) {
                 return $query->onlyTrashed();
             })
@@ -255,7 +274,7 @@ class ClientController extends Controller
             ->when(!$isManagement, function ($query) use ($user) {
                 return $query->where('agent_id', $user->id);
             })
-            ->when($search, function ($query) use ($search) {
+            ->when($search !== '', function ($query) use ($search) {
                 $query->where(function ($q) use ($search) {
                     $q->where('full_name', 'like', "%{$search}%")
                       ->orWhere('email', 'like', "%{$search}%")
@@ -264,18 +283,41 @@ class ClientController extends Controller
                       ->orWhere('company_name', 'like', "%{$search}%");
                 });
             })
-            ->when($status, function ($query) use ($status) {
+            ->when($status !== '', function ($query) use ($status) {
                 $query->where('status', $status);
             })
-            ->latest()
-            ->limit(20)
-            ->get();
+            ->when($isManagement && $assignedTo !== '', function ($query) use ($assignedTo) {
+                if ($assignedTo === 'unassigned') {
+                    return $query->whereNull('agent_id');
+                }
+                return $query->where('agent_id', (int) $assignedTo);
+            })
+            ->when($validDateFrom, function ($query) use ($validDateFrom) {
+                return $query->whereDate('created_at', '>=', $validDateFrom);
+            })
+            ->when($validDateTo, function ($query) use ($validDateTo) {
+                return $query->whereDate('created_at', '<=', $validDateTo);
+            });
+    }
 
-        return response()->json([
-            'success' => true,
-            'clients' => $clients,
-            'count' => $clients->count()
-        ]);
+    /**
+     * Get users available for the Assigned To filter dropdown.
+     */
+    protected function getAssignableFilterUsers()
+    {
+        $assignedIds = Client::withTrashed()
+            ->whereNotNull('agent_id')
+            ->distinct()
+            ->pluck('agent_id');
+
+        return User::where(function ($query) use ($assignedIds) {
+                $query->where('is_development_team', false);
+                if ($assignedIds->isNotEmpty()) {
+                    $query->orWhereIn('id', $assignedIds);
+                }
+            })
+            ->orderBy('name')
+            ->get(['id', 'name']);
     }
 
     /**

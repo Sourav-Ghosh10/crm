@@ -198,7 +198,7 @@
                             </button>
                         </div>
 
-                        <!-- Right Side: 1-on-1 Call Buttons -->
+                        <!-- Right Side: Call Buttons (1-on-1 or Group) -->
                         @if(!$selectedRoom->is_group && isset($selectedRoom->other_user) && $selectedRoom->other_user)
                             <div class="ml-auto flex items-center gap-1 sm:gap-2 z-10">
                                 <!-- Voice Call Button -->
@@ -223,9 +223,61 @@
                                     <span class="hidden md:inline">Video Call</span>
                                 </button>
                             </div>
+                        @elseif($selectedRoom->is_group)
+                            <div class="ml-auto flex items-center gap-1 sm:gap-2 z-10">
+                                <!-- Group Voice Call Button -->
+                                <button type="button"
+                                    @click="$dispatch('start-group-call', { roomId: {{ $selectedRoom->id }}, roomName: '{{ addslashes($selectedRoom->display_name) }}', callType: 'audio' })"
+                                    title="Start Group Voice Call"
+                                    class="p-2 sm:px-3 sm:py-2 text-slate-600 dark:text-slate-300 hover:text-emerald-500 dark:hover:text-emerald-400 bg-gray-200/60 dark:bg-[#282d37] hover:bg-emerald-500/10 dark:hover:bg-emerald-500/10 rounded-xl transition-all active:scale-95 flex items-center gap-1.5 text-xs font-semibold">
+                                    <svg class="w-4 h-4 text-emerald-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z"/>
+                                    </svg>
+                                    <span class="hidden md:inline">Group Call</span>
+                                </button>
+
+                                <!-- Group Video Call Button -->
+                                <button type="button"
+                                    @click="$dispatch('start-group-call', { roomId: {{ $selectedRoom->id }}, roomName: '{{ addslashes($selectedRoom->display_name) }}', callType: 'video' })"
+                                    title="Start Group Video Call"
+                                    class="p-2 sm:px-3 sm:py-2 text-slate-600 dark:text-slate-300 hover:text-indigo-500 dark:hover:text-indigo-400 bg-gray-200/60 dark:bg-[#282d37] hover:bg-indigo-500/10 dark:hover:bg-indigo-500/10 rounded-xl transition-all active:scale-95 flex items-center gap-1.5 text-xs font-semibold">
+                                    <svg class="w-4 h-4 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"/>
+                                    </svg>
+                                    <span class="hidden md:inline">Video Call</span>
+                                </button>
+                            </div>
                         @endif
 
                     </div>
+
+                    @if($selectedRoom->is_group)
+                        <!-- Live Active Group Call Banner (visible to all group members so anyone can join mid-call) -->
+                        <div x-cloak x-show="activeGroupCall"
+                            x-transition
+                            class="px-4 sm:px-6 py-2.5 bg-emerald-600/15 dark:bg-emerald-500/15 border-b border-emerald-500/30 flex items-center justify-between gap-3 shrink-0">
+                            <div class="flex items-center gap-2.5 min-w-0">
+                                <span class="relative flex h-2.5 w-2.5 shrink-0">
+                                    <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                                    <span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
+                                </span>
+                                <div class="text-xs sm:text-sm text-emerald-700 dark:text-emerald-300 font-semibold truncate">
+                                    <span x-text="activeGroupCall?.call_type === 'video' ? 'Group video call in progress' : 'Group voice call in progress'"></span>
+                                    <span class="font-normal opacity-85 ml-1"
+                                          x-show="getGroupCallParticipantCount() > 0"
+                                          x-text="'• ' + getGroupCallParticipantCount() + (getGroupCallParticipantCount() === 1 ? ' member in call' : ' members in call')"></span>
+                                </div>
+                            </div>
+                            <button type="button"
+                                @click="$dispatch('join-group-call', { roomId: roomId, roomName: '{{ addslashes($selectedRoom->display_name) }}', callType: activeGroupCall?.call_type || 'audio' })"
+                                class="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-bold shadow-sm transition-all active:scale-95 shrink-0 flex items-center gap-1.5">
+                                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z"/>
+                                </svg>
+                                <span>Join Call</span>
+                            </button>
+                        </div>
+                    @endif
 
                     <!-- Chat Messages Body -->
                     <div class="flex-1 relative overflow-hidden flex flex-col justify-end"
@@ -512,8 +564,32 @@
                                                             </div>
                                                         </template>
 
+                                                        <!-- Render Video Player IF file is a video / call recording -->
+                                                        <template x-if="isVideoAttachment(msg.attachment_name, msg.attachment_mime_type)">
+                                                            <div class="rounded-xl overflow-hidden border border-black/10 dark:border-white/15 max-w-md bg-black my-1 shadow-md">
+                                                                <video controls playsinline preload="metadata"
+                                                                    :src="attachmentUrl(msg.id, msg.attachment_name)"
+                                                                    class="w-full max-h-72 bg-black"></video>
+                                                                <div class="p-2 px-2.5 flex items-center justify-between text-xs bg-black/75 text-slate-200">
+                                                                    <span class="truncate font-medium max-w-[220px] text-[11px]"
+                                                                        x-text="msg.attachment_name"></span>
+                                                                    <div class="flex items-center gap-2 shrink-0 ml-2">
+                                                                        <a :href="downloadAttachmentUrl(msg.id)"
+                                                                            class="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-white text-[11px] font-semibold transition-colors"
+                                                                            title="Download Recording"
+                                                                            aria-label="Download recording">
+                                                                            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+                                                                            </svg>
+                                                                            <span>Download</span>
+                                                                        </a>
+                                                                    </div>
+                                                                </div>
+                                                            </div>
+                                                        </template>
+
                                                         <!-- Standard Link for other attachments -->
-                                                        <template x-if="!msg.attachment_name.toLowerCase().endsWith('.pdf') && !isImageAttachment(msg.attachment_name, msg.attachment_mime_type)">
+                                                        <template x-if="!msg.attachment_name.toLowerCase().endsWith('.pdf') && !isImageAttachment(msg.attachment_name, msg.attachment_mime_type) && !isVideoAttachment(msg.attachment_name, msg.attachment_mime_type)">
                                                             <div class="flex items-center justify-between gap-3">
                                                                 <a :href="attachmentUrl(msg.id, msg.attachment_name)"
                                                                     target="_blank" rel="noopener noreferrer"
@@ -1059,6 +1135,9 @@
                 messageEndpoint: @json($selectedRoom ? route('chat.rooms.messages.store', ['room' => $selectedRoom]) : ''),
                 attachmentBaseUrl: @json(url('chat/messages')),
                 membersBaseUrl: @json(url('chat/rooms')),
+                isGroupRoom: @json($selectedRoom ? (bool) $selectedRoom->is_group : false),
+                activeGroupCall: null,
+                groupCallStatusUrl: @json($selectedRoom && $selectedRoom->is_group ? route('call.group.status', ['room' => $selectedRoom]) : ''),
                 // All users for the add-member list
                 allUsers: @json($users->map(fn($u) => ['id' => $u->id, 'name' => $u->name, 'email' => $u->email])),
                 // Add member panel state
@@ -1081,9 +1160,24 @@
                         setTimeout(() => { this.justReconnected = false; }, 3000);
                     });
 
+                    // Sync live group call banner when a group call starts/updates/ends
+                    window.addEventListener('group-call-state-changed', (ev) => {
+                        const detail = ev.detail || {};
+                        if (parseInt(detail.roomId) !== parseInt(this.roomId)) return;
+                        if (detail.active) {
+                            this.activeGroupCall = detail.call || this.activeGroupCall || { call_type: 'audio' };
+                        } else {
+                            this.activeGroupCall = null;
+                        }
+                    });
+
                     this.initAudioContext();
 
                     if (!this.roomId) return;
+
+                    if (this.isGroupRoom && this.groupCallStatusUrl) {
+                        this.fetchActiveGroupCallStatus();
+                    }
 
                     // Seed seen IDs from server-rendered messages
                     this.messages.forEach(m => this.seenMessageIds.add(m.id));
@@ -1383,6 +1477,38 @@
                     if (mimeType && mimeType.startsWith('image/')) return true;
                     if (filename && /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(filename)) return true;
                     return false;
+                },
+
+                isVideoAttachment(filename, mimeType) {
+                    if (mimeType && mimeType.startsWith('video/')) return true;
+                    if (filename && /\.(webm|mp4|mov|ogg|mkv)$/i.test(filename)) return true;
+                    return false;
+                },
+
+                async fetchActiveGroupCallStatus() {
+                    if (!this.groupCallStatusUrl) return;
+                    try {
+                        const res = await axios.get(this.groupCallStatusUrl, {
+                            headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                        });
+                        this.activeGroupCall = res.data?.active ? (res.data.call || null) : null;
+                    } catch (e) {
+                        console.warn('[Chat] Failed to fetch active group call status:', e);
+                    }
+                },
+
+                getGroupCallParticipantCount() {
+                    if (!this.activeGroupCall) return 0;
+                    if (typeof this.activeGroupCall.participant_count === 'number') {
+                        return this.activeGroupCall.participant_count;
+                    }
+                    if (typeof this.activeGroupCall.participantCount === 'number') {
+                        return this.activeGroupCall.participantCount;
+                    }
+                    if (this.activeGroupCall.participants && typeof this.activeGroupCall.participants === 'object') {
+                        return Object.keys(this.activeGroupCall.participants).length;
+                    }
+                    return 0;
                 },
 
                 formatFileSize(bytes) {
