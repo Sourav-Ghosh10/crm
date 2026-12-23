@@ -234,6 +234,18 @@
                                 <span class="font-medium">Users</span>
                             </x-nav-link>
                         @endif
+
+                        @if(Auth::user()->isSuperAdmin())
+                            <x-nav-link :href="route('offices.index')" :active="request()->routeIs('offices.*')"
+                                class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl transition-all duration-200 group {{ request()->routeIs('offices.*') ? 'bg-indigo-50 dark:bg-indigo-900/30 text-indigo-600 dark:text-indigo-400' : 'text-gray-600 dark:text-slate-400 hover:bg-gray-50 dark:hover:bg-slate-700/50 hover:text-gray-900 dark:hover:text-white' }}">
+                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4">
+                                    </path>
+                                </svg>
+                                <span class="font-medium">Offices</span>
+                            </x-nav-link>
+                        @endif
                     @endif
                 @endauth
             </nav>
@@ -460,6 +472,18 @@
                                     <span class="font-medium">Users</span>
                                 </x-nav-link>
                             @endif
+
+                            @if(Auth::user()->isSuperAdmin())
+                                <x-nav-link :href="route('offices.index')" :active="request()->routeIs('offices.*')"
+                                    class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl {{ request()->routeIs('offices.*') ? 'bg-indigo-50 dark:bg-indigo-900/30 text-indigo-600' : 'text-gray-600 dark:text-slate-400' }}">
+                                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4">
+                                        </path>
+                                    </svg>
+                                    <span class="font-medium">Offices</span>
+                                </x-nav-link>
+                            @endif
                         @endif
                     @endauth
                 </nav>
@@ -501,7 +525,29 @@
             <header
                 class="bg-white dark:bg-slate-800 border-b border-gray-200 dark:border-slate-700 fixed top-0 left-0 w-full z-40 sm:block h-16">
                 <div class="flex items-center justify-between px-4 sm:px-6 lg:px-8 sm:pl-72 py-3">
-                    <div></div>
+                    <div class="flex items-center gap-3">
+                        @auth
+                            @if(auth()->user()->isSuperAdmin())
+                                <form method="POST" action="{{ route('offices.switch') }}" class="flex items-center gap-2">
+                                    @csrf
+                                    <span class="text-xs font-medium text-gray-500 dark:text-slate-400 hidden md:inline">Office:</span>
+                                    <select name="office_id" onchange="this.form.submit()"
+                                        class="text-xs font-semibold rounded-xl border-gray-200 dark:border-slate-600 bg-gray-50 dark:bg-slate-700 text-gray-700 dark:text-slate-200 py-1.5 pl-3 pr-8 focus:ring-2 focus:ring-indigo-500">
+                                        <option value="all" {{ !session('active_office_id') ? 'selected' : '' }}>All Offices (Global View)</option>
+                                        @foreach(\App\Models\Office::active()->orderBy('id')->get() as $navOffice)
+                                            <option value="{{ $navOffice->id }}" {{ (int) session('active_office_id') === (int) $navOffice->id ? 'selected' : '' }}>
+                                                {{ $navOffice->code }} — {{ $navOffice->name }}
+                                            </option>
+                                        @endforeach
+                                    </select>
+                                </form>
+                            @elseif(auth()->user()->office)
+                                <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-semibold bg-indigo-50 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-800">
+                                    {{ auth()->user()->office->code }} — {{ auth()->user()->office->name }}
+                                </span>
+                            @endif
+                        @endauth
+                    </div>
 
                     <div class="flex items-center gap-2 sm:gap-4">
                         <div class="relative hidden sm:block">
@@ -518,7 +564,7 @@
                         @php
                             $user = auth()->user();
                             // Query projects with end_date
-                            $notificationProjectsQuery = \App\Models\Project::with(['crmDetails', 'assignees'])
+                            $notificationProjectsQuery = \App\Models\Project::forOffice()->with(['crmDetails', 'assignees'])
                                 ->whereHas('crmDetails', function ($q) {
                                     $q->whereNotNull('end_date')->where('status', '!=', 'Completed');
                                 });

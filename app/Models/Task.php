@@ -5,11 +5,13 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use App\Traits\Auditable;
+use App\Traits\BelongsToOffice;
 
 class Task extends Model
 {
-    use SoftDeletes, Auditable;
+    use SoftDeletes, Auditable, BelongsToOffice;
     protected $fillable = [
+        'office_id',
         'user_id',
         'client_id',
         'title',

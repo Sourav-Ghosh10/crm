@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\ChatRoom;
 use App\Models\ChatRoomMember;
 use App\Models\ChatMessage;
+use App\Models\Office;
 use App\Models\User;
 use App\Events\ChatMessageSent;
 use Illuminate\Http\Request;
@@ -18,8 +19,9 @@ class ChatController extends Controller
     {
         $user = auth()->user();
         
-        // Fetch all rooms the user is a member of
+        // Fetch all rooms the user is a member of (scoped to active office when set)
         $rooms = $user->chatRooms()
+            ->forOffice()
             ->with(['members', 'messages' => function($q) {
                 $q->latest()->limit(1);
             }])
@@ -49,8 +51,9 @@ class ChatController extends Controller
             })
             ->values();
 
-        // Fetch all other users for starting DMs
+        // Fetch all other users in the same office (or active office for Super Admin) for starting DMs
         $users = User::where('id', '!=', $user->id)
+            ->forOffice()
             ->orderBy('name', 'asc')
             ->get();
 
@@ -59,8 +62,9 @@ class ChatController extends Controller
         $messages = collect();
 
         if ($selectedRoomId) {
-            // Retrieve selected room if user is a member
+            // Retrieve selected room if user is a member and belongs to accessible office
             $selectedRoom = $user->chatRooms()
+                ->forOffice()
                 ->with('members')
                 ->find($selectedRoomId);
 
@@ -102,8 +106,15 @@ class ChatController extends Controller
                 'user_ids.*' => 'exists:users,id',
             ]);
 
-            $room = DB::transaction(function() use ($request, $user) {
+            $targetOfficeId = $user->effectiveOfficeId() ?? Office::defaultId();
+
+            if (!$user->isSuperAdmin() && User::whereIn('id', $request->user_ids)->where('office_id', '!=', $targetOfficeId)->exists()) {
+                abort(403, 'Cannot add users from another office to a group chat.');
+            }
+
+            $room = DB::transaction(function() use ($request, $user, $targetOfficeId) {
                 $room = ChatRoom::create([
+                    'office_id' => $targetOfficeId,
                     'name' => $request->name,
                     'is_group' => true,
                     'created_by' => $user->id,
@@ -125,6 +136,11 @@ class ChatController extends Controller
         ]);
 
         $targetUserId = $request->user_id;
+        $targetUser = User::findOrFail($targetUserId);
+
+        if (!$user->canAccessOffice($targetUser->office_id) && !$targetUser->isSuperAdmin()) {
+            abort(403, 'Cannot start a chat with a user from another office.');
+        }
 
         if ((int)$targetUserId === $user->id) {
             return redirect()->back()->withErrors('You cannot start a chat with yourself.');
@@ -145,8 +161,10 @@ class ChatController extends Controller
         }
 
         // Create new DM room
-        $room = DB::transaction(function() use ($user, $targetUserId) {
+        $roomOfficeId = $user->effectiveOfficeId() ?? $targetUser->office_id ?? Office::defaultId();
+        $room = DB::transaction(function() use ($user, $targetUserId, $roomOfficeId) {
             $room = ChatRoom::create([
+                'office_id' => $roomOfficeId,
                 'is_group' => false,
             ]);
 
@@ -340,6 +358,11 @@ class ChatController extends Controller
 
         $request->validate(['user_id' => 'required|exists:users,id']);
         $newUserId = (int) $request->user_id;
+        $newUser = User::findOrFail($newUserId);
+
+        if (!$user->canAccessOffice($room->office_id) || (!$user->isSuperAdmin() && $room->office_id && $newUser->office_id !== $room->office_id)) {
+            return response()->json(['error' => 'Cannot add a user from another office.'], 403);
+        }
 
         // Avoid duplicate
         if (!$currentIds->contains($newUserId)) {

@@ -17,7 +17,7 @@ class CallLogController extends Controller
         $user = Auth::user();
         $isManagement = $user->isAdmin() || $user->isManager() || $user->hasRole('project-manager');
         
-        $query = CallLog::with(['client', 'staffMember', 'creator']);
+        $query = CallLog::with(['client', 'staffMember', 'creator'])->forOffice();
 
         // Filter by date range
         if ($request->has('start_date') && $request->start_date) {
@@ -58,6 +58,10 @@ class CallLogController extends Controller
      */
     public function clientIndex(Client $client)
     {
+        if (!Auth::user()->canAccessOffice($client->office_id)) {
+            abort(403, 'Unauthorized access to client call logs.');
+        }
+
         $callLogs = CallLog::where('client_id', $client->id)
             ->orderBy('call_start_time', 'desc')
             ->get();
@@ -70,6 +74,10 @@ class CallLogController extends Controller
      */
     public function create(Client $client)
     {
+        if (!Auth::user()->canAccessOffice($client->office_id)) {
+            abort(403, 'Unauthorized access.');
+        }
+
         return view('call-logs.create', compact('client'));
     }
 
@@ -78,6 +86,10 @@ class CallLogController extends Controller
      */
     public function store(Request $request, Client $client)
     {
+        if (!Auth::user()->canAccessOffice($client->office_id)) {
+            abort(403, 'Unauthorized access.');
+        }
+
         $validated = $request->validate([
             'phone_number' => 'required|string|max:20',
             'dialer_platform' => 'required|string|max:100',
@@ -95,6 +107,7 @@ class CallLogController extends Controller
         $durationSeconds = $endTime->diffInSeconds($startTime);
 
         $callLog = CallLog::create([
+            'office_id' => $client->office_id,
             'call_record_number' => CallLog::generateCallRecordNumber(),
             'client_id' => $client->id,
             'customer_name' => $client->full_name,
@@ -121,6 +134,10 @@ class CallLogController extends Controller
      */
     public function show(CallLog $callLog)
     {
+        if (!Auth::user()->canAccessOffice($callLog->office_id)) {
+            abort(403, 'Unauthorized access to call log.');
+        }
+
         $callLog->load(['client', 'staffMember', 'creator', 'updater']);
 
         return view('call-logs.show', compact('callLog'));
@@ -133,6 +150,9 @@ class CallLogController extends Controller
     public function edit(CallLog $callLog)
     {
         $user = Auth::user();
+        if (!$user->canAccessOffice($callLog->office_id)) {
+            abort(403, 'Unauthorized access to call log.');
+        }
         
         // Agents cannot edit old records
         if ($user->isAgent()) {
@@ -151,6 +171,9 @@ class CallLogController extends Controller
     public function update(Request $request, CallLog $callLog)
     {
         $user = Auth::user();
+        if (!$user->canAccessOffice($callLog->office_id)) {
+            abort(403, 'Unauthorized access to call log.');
+        }
 
         // Agents cannot update records
         if ($user->isAgent()) {
@@ -200,6 +223,9 @@ class CallLogController extends Controller
     public function destroy(CallLog $callLog)
     {
         $user = Auth::user();
+        if (!$user->canAccessOffice($callLog->office_id)) {
+            abort(403, 'Unauthorized access to call log.');
+        }
 
         if (!$user->isAdmin()) {
             abort(403, 'Only administrators can delete call records.');

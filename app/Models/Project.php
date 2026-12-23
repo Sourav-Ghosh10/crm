@@ -6,14 +6,16 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use App\Traits\Auditable;
+use App\Traits\BelongsToOffice;
 
 class Project extends Model
 {
-    use HasFactory, SoftDeletes, Auditable;
+    use HasFactory, SoftDeletes, Auditable, BelongsToOffice;
 
     protected $table = 'codec_projects';
 
     protected $fillable = [
+        'office_id',
         'customer_id',
         'project_name',
         'client_name',
@@ -90,9 +92,21 @@ class Project extends Model
     protected static function booted()
     {
         static::creating(function ($project) {
-            $lastProject = static::orderBy('id', 'desc')->first();
-            $nextId = $lastProject ? $lastProject->id + 1 : 1;
-            $project->customer_id = 'CUST-' . str_pad($nextId, 4, '0', STR_PAD_LEFT);
+            if (empty($project->customer_id)) {
+                $officeId = $project->office_id
+                    ?? (auth()->check() ? auth()->user()->effectiveOfficeId() : null)
+                    ?? Office::defaultId();
+
+                $office = $officeId ? Office::find($officeId) : null;
+                if ($office) {
+                    $project->office_id = $office->id;
+                    $project->customer_id = $office->nextProjectCustomerId();
+                } else {
+                    $lastProject = static::orderBy('id', 'desc')->first();
+                    $nextId = $lastProject ? $lastProject->id + 1 : 1;
+                    $project->customer_id = 'CUST-' . str_pad($nextId, 4, '0', STR_PAD_LEFT);
+                }
+            }
         });
     }
 }

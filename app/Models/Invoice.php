@@ -2,16 +2,18 @@
 
 namespace App\Models;
 
+use App\Traits\BelongsToOffice;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 
 class Invoice extends Model
 {
-    use HasFactory;
+    use HasFactory, BelongsToOffice;
 
     protected $table = 'codec_invoices';
 
     protected $fillable = [
+        'office_id',
         'invoice_number',
         'invoice_seq',
         'invoice_date',

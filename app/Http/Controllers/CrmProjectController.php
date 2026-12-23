@@ -12,12 +12,33 @@ use App\Services\GoogleDriveService;
 
 class CrmProjectController extends Controller
 {
+    /**
+     * Enforce office-level isolation for every {project} route handled by this controller.
+     */
+    public function callAction($method, $parameters)
+    {
+        if (isset($parameters['project']) && auth()->check()) {
+            $project = $parameters['project'] instanceof \App\Models\Project
+                ? $parameters['project']
+                : \App\Models\Project::find($parameters['project']);
+
+            if ($project && !auth()->user()->canAccessOffice($project->office_id)) {
+                if (request()->expectsJson()) {
+                    return response()->json(['error' => 'Unauthorized access to project from another office.'], 403);
+                }
+                abort(403, 'Unauthorized access to project from another office.');
+            }
+        }
+
+        return parent::callAction($method, $parameters);
+    }
+
     public function index()
     {
         $user = auth()->user();
         $statusFilter = request()->get('status');
 
-        $query = \App\Models\Project::with(['crmDetails', 'assignees', 'dailyUpdates', 'todos'])->orderBy('id', 'desc');
+        $query = \App\Models\Project::forOffice()->with(['crmDetails', 'assignees', 'dailyUpdates', 'todos'])->orderBy('id', 'desc');
 
         // If not Admin, or Manager, restrict to assigned projects (including Project Manager, Team Leads and other employees)
         if (!$user->isAdmin() && !$user->isManager() && !$user->hasRole('business-analytics')) {
@@ -58,7 +79,7 @@ class CrmProjectController extends Controller
     {
         $user = auth()->user();
 
-        $projectsQuery = \App\Models\Project::with(['crmDetails', 'assignees'])
+        $projectsQuery = \App\Models\Project::forOffice()->with(['crmDetails', 'assignees'])
             ->orderBy('project_name', 'asc');
 
         // If not Admin, Manager, restrict to assigned projects
@@ -97,6 +118,10 @@ class CrmProjectController extends Controller
     {
         $user = auth()->user();
         $project = \App\Models\Project::with(['crmDetails', 'assignees', 'dailyUpdates', 'attachments.user'])->findOrFail($projectId);
+
+        if (!$user->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access to project.');
+        }
 
         if (!$user->isAdmin() && !$user->isManager() && !$user->hasRole('business-analytics')) {
             if (!$project->assignees->contains('id', $user->id)) {
@@ -141,6 +166,10 @@ class CrmProjectController extends Controller
             }
         ])->findOrFail($projectId);
 
+        if (!$user->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access to project.');
+        }
+
         $hasGlobalAccess = $user->isAdmin() || $user->isManager() || $user->hasRole('project-manager') || $user->hasRole('business-analytics');
         $isAssigned = $project->assignees->contains('id', $user->id);
 
@@ -156,22 +185,20 @@ class CrmProjectController extends Controller
             return redirect()->route('crm-projects.daily-updates', $projectId);
         }
 
-        $users = \App\Models\User::orderBy('name', 'asc')->get();
-
-        // Filter roles and users depending on who is logged in
+        // Filter roles and users depending on who is logged in, scoped to the project's office
         if ($user->hasRole('project-manager') || $user->hasRole('team-lead')) {
             // Project Manager & Team Lead can assign to any roles except super-admin, manager, and project-manager, plus any development team users
             $roles = \App\Models\Role::whereNotIn('name', ['super-admin', 'manager', 'project-manager'])->get();
             $allowedRoleNames = $roles->pluck('name')->toArray();
-            $users = \App\Models\User::with('roles')->where(function ($q) use ($allowedRoleNames) {
+            $users = \App\Models\User::forOffice($project->office_id)->with('roles')->where(function ($q) use ($allowedRoleNames) {
                 $q->whereHas('roles', function ($sub) use ($allowedRoleNames) {
                     $sub->whereIn('name', $allowedRoleNames);
                 })->orWhere('is_development_team', true);
             })->orderBy('name', 'asc')->get();
         } else {
-            // Admin/Manager can see all roles
+            // Admin/Manager can see all roles in the project's office
             $roles = \App\Models\Role::orderBy('name', 'asc')->get();
-            $users = \App\Models\User::with('roles')->orderBy('name', 'asc')->get();
+            $users = \App\Models\User::forOffice($project->office_id)->with('roles')->orderBy('name', 'asc')->get();
         }
 
         $details = $project->crmDetails;
@@ -183,6 +210,10 @@ class CrmProjectController extends Controller
     {
         $user = auth()->user();
         $project = \App\Models\Project::with('assignees')->findOrFail($projectId);
+
+        if (!$user->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access to project.');
+        }
 
         $hasGlobalAccess = $user->isAdmin() || $user->isManager() || $user->hasRole('project-manager') || $user->hasRole('business-analytics');
         $isAssigned = $project->assignees->contains('id', $user->id);
@@ -311,6 +342,12 @@ class CrmProjectController extends Controller
 
         if ($canManageAssignments) {
             $assigneeIds = array_filter($request->input('assignee_ids', []));
+            if ($project->office_id) {
+                $assigneeIds = \App\Models\User::whereIn('id', $assigneeIds)
+                    ->where('office_id', $project->office_id)
+                    ->pluck('id')
+                    ->toArray();
+            }
             $oldAssigneeIds = $project->assignees->pluck('id')->toArray();
 
             if ($user->isAdmin() || $user->isManager() || $user->hasRole('business-analytics')) {
@@ -1140,6 +1177,10 @@ class CrmProjectController extends Controller
             abort(404, 'Attachment project not found.');
         }
 
+        if (!$user->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access.');
+        }
+
         if (!$user->isAdmin() && !$user->isManager() && !$user->hasRole('business-analytics')) {
             if (!$project->assignees->contains('id', $user->id)) {
                 abort(403, 'Unauthorized action.');
@@ -1166,6 +1207,10 @@ class CrmProjectController extends Controller
 
         if (!$project) {
             abort(404, 'Project not found.');
+        }
+
+        if (!$user->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access.');
         }
 
         if (!$user->isAdmin() && !$user->isManager() && !$user->hasRole('business-analytics')) {
@@ -1196,6 +1241,10 @@ class CrmProjectController extends Controller
             abort(404, 'Project not found.');
         }
 
+        if (!$user->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access.');
+        }
+
         if (!$user->isAdmin() && !$user->isManager() && !$user->hasRole('business-analytics')) {
             if (!$project->assignees->contains('id', $user->id)) {
                 abort(403, 'Unauthorized action.');
@@ -1222,6 +1271,10 @@ class CrmProjectController extends Controller
 
         if (!$project) {
             abort(404, 'Project not found.');
+        }
+
+        if (!$user->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access.');
         }
 
         if (!$user->isAdmin() && !$user->isManager() && !$user->hasRole('business-analytics')) {
@@ -1315,6 +1368,10 @@ class CrmProjectController extends Controller
         $attachment = ProjectAttachment::with('project.assignees')->findOrFail($attachmentId);
         $project = $attachment->project;
 
+        if (!$project || !$user->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized to delete this file.');
+        }
+
         $hasGlobalAccess = $user->isAdmin() || $user->isManager() || $user->hasRole('project-manager') || $user->hasRole('business-analytics');
         $isOwner = $attachment->user_id === $user->id;
 
@@ -1348,6 +1405,10 @@ class CrmProjectController extends Controller
             abort(404, 'Project not found.');
         }
 
+        if (!$user->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access.');
+        }
+
         if (!$user->isAdmin() && !$user->isManager() && !$user->hasRole('business-analytics')) {
             if (!$project->assignees->contains('id', $user->id)) {
                 abort(403, 'Unauthorized access.');
@@ -1374,6 +1435,10 @@ class CrmProjectController extends Controller
 
         if (!$project) {
             abort(404, 'Project not found.');
+        }
+
+        if (!$user->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access.');
         }
 
         if (!$user->isAdmin() && !$user->isManager() && !$user->hasRole('business-analytics')) {

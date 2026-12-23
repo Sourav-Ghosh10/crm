@@ -2,13 +2,18 @@
 
 namespace App\Models;
 
+use App\Traits\BelongsToOffice;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Auth;
 
 class Setting extends Model
 {
+    use BelongsToOffice;
+
     protected $table = 'codec_settings';
 
     protected $fillable = [
+        'office_id',
         'company_name',
         'company_address',
         'company_gst',
@@ -34,26 +39,34 @@ class Setting extends Model
     ];
 
     /**
-     * Retrieve the single settings row, or return defaults if none exists.
+     * Retrieve settings for the given office (or current effective office), or return defaults.
      */
-    public static function getConfig(): self
+    public static function forOffice(?int $officeId = null): self
     {
-        $setting = self::first();
+        $targetOfficeId = $officeId
+            ?? (Auth::check() ? Auth::user()->effectiveOfficeId() : null)
+            ?? Office::defaultId();
+
+        $setting = $targetOfficeId
+            ? self::where('office_id', $targetOfficeId)->first()
+            : self::first();
 
         if (!$setting) {
-            // Return default values as a new (unsaved) instance
+            $office = $targetOfficeId ? Office::find($targetOfficeId) : null;
+
             $setting = new self([
-                'company_name'         => 'Codec IT',
-                'company_address'      => 'Mani Casadona, Plot No. IIF/04, Newtown, Kolkata, West Bengal 700156',
-                'company_gst'          => '19AAGCN5427M1ZY',
-                'company_mobile'       => '022-46635616',
-                'company_email'        => 'info@codecit.com',
+                'office_id'            => $targetOfficeId,
+                'company_name'         => $office->name ?? 'Codec IT',
+                'company_address'      => $office->address ?? 'Mani Casadona, Plot No. IIF/04, Newtown, Kolkata, West Bengal 700156',
+                'company_gst'          => '',
+                'company_mobile'       => $office->phone ?? '022-46635616',
+                'company_email'        => $office->email ?? 'info@codecit.com',
                 'company_website'      => 'www.codecit.com',
-                'upi_id'               => 'codecit@upi',
-                'bank_name'            => 'HDFC Bank',
-                'bank_account'         => '50200012345678',
-                'bank_ifsc'            => 'HDFC0001234',
-                'bank_branch'          => 'Newtown Branch',
+                'upi_id'               => '',
+                'bank_name'            => '',
+                'bank_account'         => '',
+                'bank_ifsc'            => '',
+                'bank_branch'          => '',
                 'available_currencies' => [
                     ['symbol' => '₹', 'name' => 'INR'],
                     ['symbol' => '$', 'name' => 'USD'],
@@ -74,5 +87,13 @@ class Setting extends Model
         }
 
         return $setting;
+    }
+
+    /**
+     * Retrieve the settings row for the active office, or return defaults if none exists.
+     */
+    public static function getConfig(): self
+    {
+        return self::forOffice();
     }
 }

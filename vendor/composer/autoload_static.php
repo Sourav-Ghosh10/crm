@@ -680,6 +680,7 @@ class ComposerStaticInit90ba1bfa56afef0cd88d7d3c0cdcf358
     public static $classMap = array (
         'App\\Broadcasting\\FcmChannel' => __DIR__ . '/../..' . '/app/Broadcasting/FcmChannel.php',
         'App\\Console\\Commands\\GenerateDailyTodos' => __DIR__ . '/../..' . '/app/Console/Commands/GenerateDailyTodos.php',
+        'App\\Events\\CallSignalEvent' => __DIR__ . '/../..' . '/app/Events/CallSignalEvent.php',
         'App\\Events\\ChatMessageSent' => __DIR__ . '/../..' . '/app/Events/ChatMessageSent.php',
         'App\\Events\\MessageSent' => __DIR__ . '/../..' . '/app/Events/MessageSent.php',
         'App\\Events\\ProjectAssignedEvent' => __DIR__ . '/../..' . '/app/Events/ProjectAssignedEvent.php',
@@ -694,6 +695,7 @@ class ComposerStaticInit90ba1bfa56afef0cd88d7d3c0cdcf358
         'App\\Http\\Controllers\\Auth\\PasswordResetLinkController' => __DIR__ . '/../..' . '/app/Http/Controllers/Auth/PasswordResetLinkController.php',
         'App\\Http\\Controllers\\Auth\\RegisteredUserController' => __DIR__ . '/../..' . '/app/Http/Controllers/Auth/RegisteredUserController.php',
         'App\\Http\\Controllers\\Auth\\VerifyEmailController' => __DIR__ . '/../..' . '/app/Http/Controllers/Auth/VerifyEmailController.php',
+        'App\\Http\\Controllers\\CallController' => __DIR__ . '/../..' . '/app/Http/Controllers/CallController.php',
         'App\\Http\\Controllers\\CallLogController' => __DIR__ . '/../..' . '/app/Http/Controllers/CallLogController.php',
         'App\\Http\\Controllers\\ChatController' => __DIR__ . '/../..' . '/app/Http/Controllers/ChatController.php',
         'App\\Http\\Controllers\\ClientController' => __DIR__ . '/../..' . '/app/Http/Controllers/ClientController.php',
@@ -709,6 +711,7 @@ class ComposerStaticInit90ba1bfa56afef0cd88d7d3c0cdcf358
         'App\\Http\\Controllers\\TaskController' => __DIR__ . '/../..' . '/app/Http/Controllers/TaskController.php',
         'App\\Http\\Controllers\\UserController' => __DIR__ . '/../..' . '/app/Http/Controllers/UserController.php',
         'App\\Http\\Middleware\\CheckPermission' => __DIR__ . '/../..' . '/app/Http/Middleware/CheckPermission.php',
+        'App\\Http\\Middleware\\EnsureTeamAccess' => __DIR__ . '/../..' . '/app/Http/Middleware/EnsureTeamAccess.php',
         'App\\Http\\Middleware\\RoleMiddleware' => __DIR__ . '/../..' . '/app/Http/Middleware/RoleMiddleware.php',
         'App\\Http\\Requests\\Auth\\LoginRequest' => __DIR__ . '/../..' . '/app/Http/Requests/Auth/LoginRequest.php',
         'App\\Http\\Requests\\ProfileUpdateRequest' => __DIR__ . '/../..' . '/app/Http/Requests/ProfileUpdateRequest.php',

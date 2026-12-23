@@ -2,11 +2,15 @@
 
 namespace App\Models;
 
+use App\Traits\BelongsToOffice;
 use Illuminate\Database\Eloquent\Model;
 
 class CallLog extends Model
 {
+    use BelongsToOffice;
+
     protected $fillable = [
+        'office_id',
         'call_record_number',
         'client_id',
         'customer_name',

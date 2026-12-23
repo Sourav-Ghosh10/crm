@@ -28,6 +28,18 @@ class CallController extends Controller
 
         $currentUser = auth()->user();
 
+        $targetUser = User::find($data['target_user_id']);
+        if (!$targetUser || (!$currentUser->canAccessOffice($targetUser->office_id) && !$targetUser->isSuperAdmin())) {
+            return response()->json(['error' => 'Unauthorized cross-office call signal.'], 403);
+        }
+
+        if (!empty($data['room_id'])) {
+            $room = ChatRoom::find($data['room_id']);
+            if (!$room || !$currentUser->canAccessOffice($room->office_id) || !$room->members()->where('user_id', $currentUser->id)->exists()) {
+                return response()->json(['error' => 'Unauthorized room call signal.'], 403);
+            }
+        }
+
         if (config('app.debug')) {
             \Illuminate\Support\Facades\Log::debug('[CallController@signal] Relaying signal:', [
                 'sender_id'      => $currentUser->id,
@@ -66,8 +78,8 @@ class CallController extends Controller
         $user = auth()->user();
         $room = ChatRoom::findOrFail($data['room_id']);
 
-        // Only members of the room can log messages
-        if (!$room->members()->where('user_id', $user->id)->exists()) {
+        // Only members of the room in the same office can log messages
+        if (!$user->canAccessOffice($room->office_id) || !$room->members()->where('user_id', $user->id)->exists()) {
             return response()->json(['error' => 'Unauthorized'], 403);
         }
 
@@ -114,7 +126,7 @@ class CallController extends Controller
     public function groupCallStatus(ChatRoom $room)
     {
         $user = auth()->user();
-        if (!$room->members()->where('user_id', $user->id)->exists()) {
+        if (!$user->canAccessOffice($room->office_id) || !$room->members()->where('user_id', $user->id)->exists()) {
             return response()->json(['error' => 'Unauthorized'], 403);
         }
 
@@ -132,7 +144,7 @@ class CallController extends Controller
     public function startGroupCall(Request $request, ChatRoom $room)
     {
         $user = auth()->user();
-        if (!$room->is_group || !$room->members()->where('user_id', $user->id)->exists()) {
+        if (!$room->is_group || !$user->canAccessOffice($room->office_id) || !$room->members()->where('user_id', $user->id)->exists()) {
             return response()->json(['error' => 'Unauthorized'], 403);
         }
 
@@ -270,7 +282,7 @@ class CallController extends Controller
     public function joinGroupCall(Request $request, ChatRoom $room)
     {
         $user = auth()->user();
-        if (!$room->is_group || !$room->members()->where('user_id', $user->id)->exists()) {
+        if (!$room->is_group || !$user->canAccessOffice($room->office_id) || !$room->members()->where('user_id', $user->id)->exists()) {
             return response()->json(['error' => 'Unauthorized'], 403);
         }
 
@@ -345,7 +357,7 @@ class CallController extends Controller
     public function leaveGroupCall(Request $request, ChatRoom $room)
     {
         $user = auth()->user();
-        if (!$room->members()->where('user_id', $user->id)->exists()) {
+        if (!$user->canAccessOffice($room->office_id) || !$room->members()->where('user_id', $user->id)->exists()) {
             return response()->json(['error' => 'Unauthorized'], 403);
         }
 
@@ -464,7 +476,7 @@ class CallController extends Controller
     public function uploadGroupRecording(Request $request, ChatRoom $room)
     {
         $user = auth()->user();
-        if (!$room->members()->where('user_id', $user->id)->exists()) {
+        if (!$user->canAccessOffice($room->office_id) || !$room->members()->where('user_id', $user->id)->exists()) {
             return response()->json(['error' => 'Unauthorized'], 403);
         }
 

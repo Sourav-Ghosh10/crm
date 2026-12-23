@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use Illuminate\Http\Request;
 use Barryvdh\DomPDF\Facade\Pdf;
 
+use App\Models\Office;
 use App\Models\Project;
 use App\Models\Payment;
 use App\Models\Invoice;
@@ -22,7 +23,7 @@ class ProjectController extends Controller
         $search = $request->get('search');
         $user = auth()->user();
 
-        $projectsQuery = Project::query()
+        $projectsQuery = Project::forOffice()
             ->withSum('projectAmounts as calculated_base_amount', 'project_amount')
             ->withSum('projectAmounts as calculated_total_amount', 'total_amount')
             ->withSum('payments as calculated_paid_amount', 'amount')
@@ -50,10 +51,10 @@ class ProjectController extends Controller
         $projects = $projectsQuery->get();
 
         // Calculate real stats with currency conversion
-        $settings = Setting::getConfig();
+        $settings = Setting::forOffice();
         $defaultCurrency = '₹'; // Revenue box is specifically requested in INR
 
-        $statsBaseQuery = Project::query();
+        $statsBaseQuery = Project::forOffice();
         if (!$user->isAdmin() && !$user->isManager() && !$user->hasRole('business-analytics')) {
             $statsBaseQuery->whereHas('assignees', function ($q) use ($user) {
                 $q->where('user_id', $user->id);
@@ -61,7 +62,8 @@ class ProjectController extends Controller
         }
         $allowedProjectIds = $statsBaseQuery->pluck('id');
 
-        $paymentsQuery = Payment::join('codec_projects', 'codec_payments.project_id', '=', 'codec_projects.id')
+        $paymentsQuery = Payment::forOffice()
+            ->join('codec_projects', 'codec_payments.project_id', '=', 'codec_projects.id')
             ->select('codec_payments.amount', 'codec_projects.project_currency');
 
         if (!$user->isAdmin() && !$user->isManager() && !$user->hasRole('business-analytics')) {
@@ -115,7 +117,7 @@ class ProjectController extends Controller
      */
     public function settings()
     {
-        $config = Setting::getConfig();
+        $config = Setting::forOffice();
         return view('projects.settings', compact('config'));
     }
 
@@ -169,8 +171,10 @@ class ProjectController extends Controller
             'default_terms' => $data['default_terms'] ?? null,
         ];
 
-        // updateOrCreate: always keep a single row (id = 1)
-        Setting::updateOrCreate(['id' => 1], $settingsData);
+        $officeId = auth()->user()->effectiveOfficeId() ?? Office::defaultId();
+
+        // updateOrCreate: keep one settings row per office
+        Setting::updateOrCreate(['office_id' => $officeId], $settingsData);
 
         return redirect()->route('projects.settings')
             ->with('success', 'Settings saved successfully!');
@@ -181,7 +185,7 @@ class ProjectController extends Controller
      */
     public function invoices()
     {
-        $invoices = Invoice::with('payments.project')->orderBy('created_at', 'desc')->get();
+        $invoices = Invoice::forOffice()->with('payments.project')->orderBy('created_at', 'desc')->get();
         return view('projects.invoices', compact('invoices'));
     }
 
@@ -213,20 +217,8 @@ class ProjectController extends Controller
             'terms' => 'nullable|string',
         ]);
 
-        // Default company data matching the Python script / Settings
-        $company = [
-            'name' => 'NRNST TECH PRIVATE LIMITED',
-            'gst' => '19AAGCN5427M1ZY',
-            'address' => "Mani Casadona, Plot No. IIF/04, Newtown, Kolkata, West Bengal 700156",
-            'mobile' => '+91 98765 43210',
-            'email' => 'info@nrnsttech.com',
-            'website' => 'www.nrnsttech.com',
-            'upi' => 'nrnsttech@hdfc',
-            'bank_name' => 'HDFC Bank',
-            'bank_account' => '12345678901234',
-            'bank_ifsc' => 'HDFC0001234',
-            'bank_branch' => 'Salt Lake, Kolkata',
-        ];
+        $settings = Setting::forOffice();
+        $company = $this->buildCompanyArray($settings);
 
         // Process items and totals
         $subtotal = 0;
@@ -275,8 +267,8 @@ class ProjectController extends Controller
             'grand_total' => $grand_total,
             'grand_total_words' => $this->numberToWordsIndia($grand_total),
             'currency_symbol' => '₹',
-            'notes' => $data['notes'] ?? 'Thank you for your business! We appreciate your trust in our services.',
-            'terms' => $data['terms'] ?? "1. Payment is due within 14 days of invoice date.\n2. Please include invoice number with payment.\n3. Late payments may incur additional charges.\n4. All services are subject to our standard terms and conditions.",
+            'notes' => $data['notes'] ?? ($settings->default_notes ?: 'Thank you for your business! We appreciate your trust in our services.'),
+            'terms' => $data['terms'] ?? ($settings->default_terms ?: "1. Payment is due within 14 days of invoice date.\n2. Please include invoice number with payment."),
 
             'bank_name' => $company['bank_name'],
             'bank_account' => $company['bank_account'],
@@ -358,7 +350,7 @@ class ProjectController extends Controller
      */
     public function create()
     {
-        $settings = Setting::getConfig();
+        $settings = Setting::forOffice();
         return view('projects.create', compact('settings'));
     }
 
@@ -388,8 +380,11 @@ class ProjectController extends Controller
             'supplementary_charges.*.total_amount' => 'required|numeric|min:0',
         ]);
 
+        $targetOfficeId = auth()->user()->effectiveOfficeId() ?? Office::defaultId();
+        $data['office_id'] = $targetOfficeId;
+
         if (empty($data['tax_name'])) {
-            $settings = Setting::getConfig();
+            $settings = Setting::forOffice($targetOfficeId);
             $taxTypeMatch = collect($settings->available_taxes)->firstWhere('rate', $data['tax_rate']);
             $data['tax_name'] = $taxTypeMatch ? $taxTypeMatch['name'] : ($data['tax_rate'] == 0 ? 'No Tax' : 'GST');
         }
@@ -435,6 +430,10 @@ class ProjectController extends Controller
         $user = auth()->user();
         $projectModel = Project::findOrFail($id);
 
+        if (!$user->canAccessOffice($projectModel->office_id)) {
+            abort(403, 'Unauthorized access to project.');
+        }
+
         if (!$user->isAdmin() && !$user->isManager() && !$user->hasRole('business-analytics')) {
             if (!$projectModel->assignees->contains('id', $user->id)) {
                 abort(403, 'Unauthorized action.');
@@ -465,7 +464,12 @@ class ProjectController extends Controller
             ->withSum('projectAmounts as calculated_total_amount', 'total_amount')
             ->withSum('payments as calculated_paid_amount', 'amount')
             ->findOrFail($id);
-        $settings = Setting::getConfig();
+
+        if (!auth()->user()->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access to project.');
+        }
+
+        $settings = Setting::forOffice($project->office_id);
 
         // Sum of total_amount in codec_project_amount for this project
         $totalProjectCost = ProjectAmount::where('project_id', $id)->sum('total_amount');
@@ -476,6 +480,9 @@ class ProjectController extends Controller
     public function update(Request $request, $id)
     {
         $project = Project::findOrFail($id);
+        if (!auth()->user()->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access to project.');
+        }
 
         $data = $request->validate([
             'project_name' => 'required|string|max:255',
@@ -536,6 +543,9 @@ class ProjectController extends Controller
     public function destroy($id)
     {
         $project = Project::findOrFail($id);
+        if (!auth()->user()->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access to project.');
+        }
         $project->delete();
 
         return redirect()->route('projects.index')
@@ -555,6 +565,9 @@ class ProjectController extends Controller
         ]);
 
         $project = Project::findOrFail($data['project_id']);
+        if (!auth()->user()->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access to project.');
+        }
 
         // Financial breakdown based on project tax rate
         $tax_rate = $project->tax_rate;
@@ -563,6 +576,7 @@ class ProjectController extends Controller
 
         // 1. Save to codec_payments
         $payment = Payment::create([
+            'office_id' => $project->office_id,
             'project_id' => $data['project_id'],
             'amount' => $data['amount'],
             'date' => $data['payment_date'],
@@ -582,6 +596,9 @@ class ProjectController extends Controller
     public function generatePaymentInvoice(Request $request, $projectId)
     {
         $project = Project::findOrFail($projectId);
+        if (!auth()->user()->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access to project.');
+        }
         $paymentIds = $request->input('payment_ids', []);
 
         // Load selected payments (or all if none specified)
@@ -613,7 +630,7 @@ class ProjectController extends Controller
             }
         }
 
-        $settings = Setting::getConfig();
+        $settings = Setting::forOffice($project->office_id);
 
         // Build items array from payments
         $items = [];
@@ -648,15 +665,16 @@ class ProjectController extends Controller
             $selected_taxes[] = ['name' => $taxName, 'rate' => $tax_rate, 'amount' => $tax_amount];
         }
 
-        // Global sequential invoice number: CI-MMDDYY-XXX
-        $maxSeq = Invoice::max('invoice_seq') ?? 0;
-        $nextNum = $maxSeq + 1;
-
-        // Generate the new invoice number
-        $invoiceNumber = 'CI-' . date('mdy') . '-' . str_pad($nextNum, 3, '0', STR_PAD_LEFT);
+        // Per-office atomic sequential invoice number: {CODE}-{PREFIX}-MMDDYY-XXX
+        $officeId = $project->office_id ?? auth()->user()->effectiveOfficeId() ?? Office::defaultId();
+        $office = Office::findOrFail($officeId);
+        $invSeqData = $office->nextInvoiceSequenceAndNumber();
+        $nextNum = $invSeqData['seq'];
+        $invoiceNumber = $invSeqData['number'];
 
         // Record the invoice in the database to ensure the sequence persists
         $invoice = Invoice::create([
+            'office_id' => $office->id,
             'invoice_number' => $invoiceNumber,
             'invoice_seq' => $nextNum,
             'invoice_date' => now(),
@@ -675,18 +693,7 @@ class ProjectController extends Controller
         // Link payments to this invoice
         Payment::whereIn('id', $paymentIds)->update(['invoice_id' => $invoice->id]);
 
-        $company = [
-            'name' => $settings->company_name ?? 'NRNST TECH PRIVATE LIMITED',
-            'gst' => $settings->company_gst ?? '19AAGCN5427M1ZY',
-            'address' => $settings->company_address ?? 'Mani Casadona, Plot No, IIF/04, Newtown, Kolkata, West Bengal 700156',
-            'mobile' => $settings->company_mobile ?? '+91 022-46635616',
-            'email' => $settings->company_email ?? 'info@codecit.com',
-            'website' => $settings->company_website ?? 'www.codecit.com',
-            'bank_name' => $settings->bank_name ?? 'HDFC Bank',
-            'bank_account' => $settings->bank_account ?? '12345678901234',
-            'bank_ifsc' => $settings->bank_ifsc ?? 'HDFC0001234',
-            'bank_branch' => $settings->bank_branch ?? 'Salt Lake, Kolkata',
-        ];
+        $company = $this->buildCompanyArray($settings);
 
         $pdfData = [
             'invoice_type_label' => 'TAX INVOICE',
@@ -701,7 +708,7 @@ class ProjectController extends Controller
             'company_mobile' => $company['mobile'],
             'company_email' => $company['email'],
             'company_website' => $company['website'],
-            'company_upi' => $settings->upi_id ?? '',
+            'company_upi' => $company['upi'],
             'bank_name' => $company['bank_name'],
             'bank_account' => $company['bank_account'],
             'bank_ifsc' => $company['bank_ifsc'],
@@ -718,8 +725,8 @@ class ProjectController extends Controller
             'grand_total' => $grand_total,
             'grand_total_words' => $this->numberToWordsIndia($grand_total),
             'currency_symbol' => $project->project_currency ?? '₹',
-            'notes' => 'Thank you for your business! We appreciate your trust in our services.',
-            'terms' => "1. Payment is due within 14 days of invoice date.\n2. Please include invoice number with payment.\n3. Late payments may incur additional charges.\n4. All services are subject to our standard terms and conditions.",
+            'notes' => $settings->default_notes ?: 'Thank you for your business! We appreciate your trust in our services.',
+            'terms' => $settings->default_terms ?: "1. Payment is due within 14 days of invoice date.\n2. Please include invoice number with payment.",
         ];
 
         $pdf = Pdf::loadView('projects.invoice_pdf', $pdfData)->setPaper('a4', 'portrait');
@@ -729,7 +736,10 @@ class ProjectController extends Controller
     public function downloadLedger($id)
     {
         $project = Project::findOrFail($id);
-        $settings = Setting::getConfig();
+        if (!auth()->user()->canAccessOffice($project->office_id)) {
+            abort(403, 'Unauthorized access to project ledger.');
+        }
+        $settings = Setting::forOffice($project->office_id);
         // Handle both 'Paid' and legacy 'completed' status values
         $payments = $project->payments()->whereIn('status', ['Paid', 'completed'])->get();
 
@@ -783,18 +793,7 @@ class ProjectController extends Controller
             $selected_taxes[] = ['name' => $taxName, 'rate' => $tax_rate, 'amount' => $tax_amount];
         }
 
-        $company = [
-            'name' => $settings->company_name ?? 'NRNST TECH PRIVATE LIMITED',
-            'gst' => $settings->company_gst ?? '19AAGCN5427M1ZY',
-            'address' => $settings->company_address ?? 'Mani Casadona, Plot No, IIF/04, Newtown, Kolkata, West Bengal 700156',
-            'mobile' => $settings->company_mobile ?? '+91 022-46635616',
-            'email' => $settings->company_email ?? 'info@codecit.com',
-            'website' => $settings->company_website ?? 'www.codecit.com',
-            'bank_name' => $settings->bank_name ?? 'HDFC Bank',
-            'bank_account' => $settings->bank_account ?? '12345678901234',
-            'bank_ifsc' => $settings->bank_ifsc ?? 'HDFC0001234',
-            'bank_branch' => $settings->bank_branch ?? 'Salt Lake, Kolkata',
-        ];
+        $company = $this->buildCompanyArray($settings);
 
         $pdfData = [
             'invoice_type_label' => 'LEDGER BALANCE',
@@ -809,7 +808,7 @@ class ProjectController extends Controller
             'company_mobile' => $company['mobile'],
             'company_email' => $company['email'],
             'company_website' => $company['website'],
-            'company_upi' => $settings->upi_id ?? '',
+            'company_upi' => $company['upi'],
             'bank_name' => $company['bank_name'],
             'bank_account' => $company['bank_account'],
             'bank_ifsc' => $company['bank_ifsc'],
@@ -826,8 +825,8 @@ class ProjectController extends Controller
             'grand_total' => $grand_total,
             'grand_total_words' => $this->numberToWordsIndia($grand_total),
             'currency_symbol' => $project->project_currency ?? '₹',
-            'notes' => 'Thank you for your business! We appreciate your trust in our services.',
-            'terms' => "1. Payment is due within 14 days of invoice date.\n2. Please include invoice number with payment.\n3. Late payments may incur additional charges.\n4. All services are subject to our standard terms and conditions.",
+            'notes' => $settings->default_notes ?: 'Thank you for your business! We appreciate your trust in our services.',
+            'terms' => $settings->default_terms ?: "1. Payment is due within 14 days of invoice date.\n2. Please include invoice number with payment.",
 
             'paidTotal' => $paidTotal,
             'remainingBalance' => $remainingBalance,
@@ -841,7 +840,9 @@ class ProjectController extends Controller
     public function downloadInvoice($id)
     {
         $invoice = Invoice::with('payments.project')->findOrFail($id);
-        $settings = Setting::getConfig();
+        if (!auth()->user()->canAccessOffice($invoice->office_id)) {
+            abort(403, 'Unauthorized access to invoice.');
+        }
 
         // Get project from data or payments
         $project = $invoice->payments->first()?->project;
@@ -852,6 +853,8 @@ class ProjectController extends Controller
         if (!$project) {
             return back()->with('error', 'Project not found for this invoice.');
         }
+
+        $settings = Setting::forOffice($invoice->office_id ?? $project->office_id);
 
         // Reconstruct items from payments
         $items = [];
@@ -892,18 +895,7 @@ class ProjectController extends Controller
             $selected_taxes[] = ['name' => $taxName, 'rate' => $tax_rate, 'amount' => $invoice->tax_amount];
         }
 
-        $company = [
-            'name' => $settings->company_name ?? 'NRNST TECH PRIVATE LIMITED',
-            'gst' => $settings->company_gst ?? '19AAGCN5427M1ZY',
-            'address' => $settings->company_address ?? 'Mani Casadona, Plot No, IIF/04, Newtown, Kolkata, West Bengal 700156',
-            'mobile' => $settings->company_mobile ?? '+91 022-46635616',
-            'email' => $settings->company_email ?? 'info@codecit.com',
-            'website' => $settings->company_website ?? 'www.codecit.com',
-            'bank_name' => $settings->bank_name ?? 'HDFC Bank',
-            'bank_account' => $settings->bank_account ?? '12345678901234',
-            'bank_ifsc' => $settings->bank_ifsc ?? 'HDFC0001234',
-            'bank_branch' => $settings->bank_branch ?? 'Salt Lake, Kolkata',
-        ];
+        $company = $this->buildCompanyArray($settings);
 
         $pdfData = [
             'invoice_type_label' => 'TAX INVOICE',
@@ -918,7 +910,7 @@ class ProjectController extends Controller
             'company_mobile' => $company['mobile'],
             'company_email' => $company['email'],
             'company_website' => $company['website'],
-            'company_upi' => $settings->upi_id ?? '',
+            'company_upi' => $company['upi'],
             'bank_name' => $company['bank_name'],
             'bank_account' => $company['bank_account'],
             'bank_ifsc' => $company['bank_ifsc'],
@@ -935,11 +927,31 @@ class ProjectController extends Controller
             'grand_total' => $invoice->total_amount,
             'grand_total_words' => $this->numberToWordsIndia($invoice->total_amount),
             'currency_symbol' => $project->project_currency ?? '₹',
-            'notes' => 'Thank you for your business! We appreciate your trust in our services.',
-            'terms' => "1. Payment is due within 14 days of invoice date.\n2. Please include invoice number with payment.\n3. Late payments may incur additional charges.\n4. All services are subject to our standard terms and conditions.",
+            'notes' => $settings->default_notes ?: 'Thank you for your business! We appreciate your trust in our services.',
+            'terms' => $settings->default_terms ?: "1. Payment is due within 14 days of invoice date.\n2. Please include invoice number with payment.",
         ];
 
         $pdf = Pdf::loadView('projects.invoice_pdf', $pdfData)->setPaper('a4', 'portrait');
         return $pdf->download(str_replace(['/', '\\'], '-', $invoice->invoice_number) . '.pdf');
+    }
+
+    /**
+     * Build company details array from office-scoped settings.
+     */
+    private function buildCompanyArray(Setting $settings): array
+    {
+        return [
+            'name' => $settings->company_name ?? '',
+            'gst' => $settings->company_gst ?? '',
+            'address' => $settings->company_address ?? '',
+            'mobile' => $settings->company_mobile ?? '',
+            'email' => $settings->company_email ?? '',
+            'website' => $settings->company_website ?? '',
+            'upi' => $settings->upi_id ?? '',
+            'bank_name' => $settings->bank_name ?? '',
+            'bank_account' => $settings->bank_account ?? '',
+            'bank_ifsc' => $settings->bank_ifsc ?? '',
+            'bank_branch' => $settings->bank_branch ?? '',
+        ];
     }
 }

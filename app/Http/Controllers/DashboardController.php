@@ -43,7 +43,7 @@ class DashboardController extends Controller
 
         // Fetch recent clients for the table (Follow-up scenario)
         $isAgent = !$user->isAdmin() && !$user->isManager() && !$user->hasRole('project-manager');
-        $recentClients = Client::query()
+        $recentClients = Client::forOffice()
             ->when($isAgent, fn($q) => $q->where('agent_id', $user->id))
             ->with(['callLogs' => fn($q) => $q->latest()])
             ->latest()
@@ -51,7 +51,8 @@ class DashboardController extends Controller
             ->get();
 
         // Fetch upcoming tasks (from today onwards)
-        $upcomingTasks = CallLog::whereDate('next_follow_up_date', '>=', today())
+        $upcomingTasks = CallLog::forOffice()
+            ->whereDate('next_follow_up_date', '>=', today())
             ->when($isAgent, fn($q) => $q->where('staff_member_id', $user->id))
             ->with('client')
             ->orderBy('next_follow_up_date', 'asc')
@@ -59,7 +60,8 @@ class DashboardController extends Controller
             ->get();
 
         // Fetch upcoming events/meetings (from the new tasks table)
-        $upcomingEvents = Task::where('user_id', $user->id)
+        $upcomingEvents = Task::forOffice()
+            ->where('user_id', $user->id)
             ->whereDate('due_at', '>=', today())
             ->where('is_completed', false)
             ->orderBy('due_at', 'asc')
@@ -71,7 +73,8 @@ class DashboardController extends Controller
         $todayFollowUps = [];
 
         if ($showPopup) {
-            $todayFollowUps = CallLog::whereDate('next_follow_up_date', today())
+            $todayFollowUps = CallLog::forOffice()
+                ->whereDate('next_follow_up_date', today())
                 ->where('staff_member_id', $user->id)
                 ->with('client')
                 ->get();
@@ -98,7 +101,7 @@ class DashboardController extends Controller
         ];
 
         $isAgent = !$user->isAdmin() && !$user->isManager() && !$user->hasRole('project-manager');
-        $query = Client::query();
+        $query = Client::forOffice();
 
         if ($isAgent) {
             $query->where('agent_id', $user->id);
@@ -112,13 +115,13 @@ class DashboardController extends Controller
 
         // Calls Today: Total calls logged today
         if ($isAgent) {
-            $stats['callsToday'] = CallLog::where('staff_member_id', $user->id)
+            $stats['callsToday'] = CallLog::forOffice()->where('staff_member_id', $user->id)
                 ->whereDate('call_start_time', today())->count();
-            $stats['pendingTasks'] = Task::where('user_id', $user->id)
+            $stats['pendingTasks'] = Task::forOffice()->where('user_id', $user->id)
                 ->where('is_completed', false)->count();
         } else {
-            $stats['callsToday'] = CallLog::whereDate('call_start_time', today())->count();
-            $stats['pendingTasks'] = Task::where('is_completed', false)->count();
+            $stats['callsToday'] = CallLog::forOffice()->whereDate('call_start_time', today())->count();
+            $stats['pendingTasks'] = Task::forOffice()->where('is_completed', false)->count();
         }
 
         // Generate initial chart data
@@ -172,19 +175,19 @@ class DashboardController extends Controller
                 $labels[] = $dateString;
 
                 // Calls count
-                $callsQuery = CallLog::whereDate('call_start_time', $dateString);
+                $callsQuery = CallLog::forOffice()->whereDate('call_start_time', $dateString);
                 if ($isAgent)
                     $callsQuery->where('staff_member_id', $user->id);
                 $calls[] = $callsQuery->count();
 
                 // Follow-ups count
-                $followUpsQuery = CallLog::whereDate('next_follow_up_date', $dateString);
+                $followUpsQuery = CallLog::forOffice()->whereDate('next_follow_up_date', $dateString);
                 if ($isAgent)
                     $followUpsQuery->where('staff_member_id', $user->id);
                 $followUps[] = $followUpsQuery->count();
 
                 // Events count
-                $eventsQuery = Task::whereDate('due_at', $dateString);
+                $eventsQuery = Task::forOffice()->whereDate('due_at', $dateString);
                 if ($isAgent)
                     $eventsQuery->where('user_id', $user->id);
                 $events[] = $eventsQuery->count();
@@ -197,19 +200,19 @@ class DashboardController extends Controller
                 $labels[] = $date->format('D');
 
                 // Calls
-                $callsQuery = CallLog::whereDate('call_start_time', $dateString);
+                $callsQuery = CallLog::forOffice()->whereDate('call_start_time', $dateString);
                 if ($isAgent)
                     $callsQuery->where('staff_member_id', $user->id);
                 $calls[] = $callsQuery->count();
 
                 // Follow-ups
-                $followUpsQuery = CallLog::whereDate('next_follow_up_date', $dateString);
+                $followUpsQuery = CallLog::forOffice()->whereDate('next_follow_up_date', $dateString);
                 if ($isAgent)
                     $followUpsQuery->where('staff_member_id', $user->id);
                 $followUps[] = $followUpsQuery->count();
 
                 // Events
-                $eventsQuery = Task::whereDate('due_at', $dateString);
+                $eventsQuery = Task::forOffice()->whereDate('due_at', $dateString);
                 if ($isAgent)
                     $eventsQuery->where('user_id', $user->id);
                 $events[] = $eventsQuery->count();
@@ -221,21 +224,21 @@ class DashboardController extends Controller
                 $labels[] = $date->format('M');
 
                 // Calls
-                $callsQuery = CallLog::whereMonth('call_start_time', $date->month)
+                $callsQuery = CallLog::forOffice()->whereMonth('call_start_time', $date->month)
                     ->whereYear('call_start_time', $date->year);
                 if ($isAgent)
                     $callsQuery->where('staff_member_id', $user->id);
                 $calls[] = $callsQuery->count();
 
                 // Follow-ups
-                $followUpsQuery = CallLog::whereMonth('next_follow_up_date', $date->month)
+                $followUpsQuery = CallLog::forOffice()->whereMonth('next_follow_up_date', $date->month)
                     ->whereYear('next_follow_up_date', $date->year);
                 if ($isAgent)
                     $followUpsQuery->where('staff_member_id', $user->id);
                 $followUps[] = $followUpsQuery->count();
 
                 // Events
-                $eventsQuery = Task::whereMonth('due_at', $date->month)
+                $eventsQuery = Task::forOffice()->whereMonth('due_at', $date->month)
                     ->whereYear('due_at', $date->year);
                 if ($isAgent)
                     $eventsQuery->where('user_id', $user->id);
@@ -248,21 +251,21 @@ class DashboardController extends Controller
                 $labels[] = $date->format('M');
 
                 // Calls
-                $callsQuery = CallLog::whereMonth('call_start_time', $date->month)
+                $callsQuery = CallLog::forOffice()->whereMonth('call_start_time', $date->month)
                     ->whereYear('call_start_time', $date->year);
                 if ($isAgent)
                     $callsQuery->where('staff_member_id', $user->id);
                 $calls[] = $callsQuery->count();
 
                 // Follow-ups
-                $followUpsQuery = CallLog::whereMonth('next_follow_up_date', $date->month)
+                $followUpsQuery = CallLog::forOffice()->whereMonth('next_follow_up_date', $date->month)
                     ->whereYear('next_follow_up_date', $date->year);
                 if ($isAgent)
                     $followUpsQuery->where('staff_member_id', $user->id);
                 $followUps[] = $followUpsQuery->count();
 
                 // Events
-                $eventsQuery = Task::whereMonth('due_at', $date->month)
+                $eventsQuery = Task::forOffice()->whereMonth('due_at', $date->month)
                     ->whereYear('due_at', $date->year);
                 if ($isAgent)
                     $eventsQuery->where('user_id', $user->id);
@@ -285,7 +288,7 @@ class DashboardController extends Controller
      */
     private function getProjectQuery($user, $restrictToAssigned = false)
     {
-        $query = Project::query();
+        $query = Project::forOffice();
         if ($restrictToAssigned) {
             $query->whereHas('assignees', function($q) use ($user) {
                 $q->where('user_id', $user->id);
@@ -567,7 +570,7 @@ class DashboardController extends Controller
      */
     private function getRecentActivities($user, $restrictToAssigned = false)
     {
-        $query = AuditTrail::with('user');
+        $query = AuditTrail::forOffice()->with('user');
         
         $canSeeAll = $user->isAdmin() || $user->hasRole('project-manager') || $user->hasRole('business-analytics');
         if (!$canSeeAll) {

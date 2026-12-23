@@ -2,11 +2,14 @@
 
 namespace App\Models;
 
+use App\Traits\BelongsToOffice;
 use Illuminate\Database\Eloquent\Model;
 
 class ChatRoom extends Model
 {
-    protected $fillable = ['name', 'is_group', 'created_by'];
+    use BelongsToOffice;
+
+    protected $fillable = ['office_id', 'name', 'is_group', 'created_by'];
 
     public function members()
     {

@@ -22,11 +22,17 @@ class RoleMiddleware
 
         $user = Auth::user();
 
+        // Super Admin has unrestricted access across all role-gated routes
+        if ($user->isSuperAdmin()) {
+            return $next($request);
+        }
+
         // Check if user has the required role
         if (!$user->hasRole($role)) {
-            // Check if user has any of the allowed roles
             $roles = explode('|', $role);
-            if (!$user->hasAnyRole($roles)) {
+            $hasOfficeAdminMatch = $user->isOfficeAdmin() && (in_array('Admin', $roles, true) || in_array('office-admin', $roles, true));
+
+            if (!$hasOfficeAdminMatch && !$user->hasAnyRole($roles)) {
                 abort(403, 'Unauthorized access. You do not have permission to access this resource.');
             }
         }
