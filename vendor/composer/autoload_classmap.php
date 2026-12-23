@@ -8,6 +8,7 @@ $baseDir = dirname($vendorDir);
 return array(
     'App\\Broadcasting\\FcmChannel' => $baseDir . '/app/Broadcasting/FcmChannel.php',
     'App\\Console\\Commands\\GenerateDailyTodos' => $baseDir . '/app/Console/Commands/GenerateDailyTodos.php',
+    'App\\Events\\CallSignalEvent' => $baseDir . '/app/Events/CallSignalEvent.php',
     'App\\Events\\ChatMessageSent' => $baseDir . '/app/Events/ChatMessageSent.php',
     'App\\Events\\MessageSent' => $baseDir . '/app/Events/MessageSent.php',
     'App\\Events\\ProjectAssignedEvent' => $baseDir . '/app/Events/ProjectAssignedEvent.php',
@@ -22,6 +23,7 @@ return array(
     'App\\Http\\Controllers\\Auth\\PasswordResetLinkController' => $baseDir . '/app/Http/Controllers/Auth/PasswordResetLinkController.php',
     'App\\Http\\Controllers\\Auth\\RegisteredUserController' => $baseDir . '/app/Http/Controllers/Auth/RegisteredUserController.php',
     'App\\Http\\Controllers\\Auth\\VerifyEmailController' => $baseDir . '/app/Http/Controllers/Auth/VerifyEmailController.php',
+    'App\\Http\\Controllers\\CallController' => $baseDir . '/app/Http/Controllers/CallController.php',
     'App\\Http\\Controllers\\CallLogController' => $baseDir . '/app/Http/Controllers/CallLogController.php',
     'App\\Http\\Controllers\\ChatController' => $baseDir . '/app/Http/Controllers/ChatController.php',
     'App\\Http\\Controllers\\ClientController' => $baseDir . '/app/Http/Controllers/ClientController.php',
@@ -37,6 +39,7 @@ return array(
     'App\\Http\\Controllers\\TaskController' => $baseDir . '/app/Http/Controllers/TaskController.php',
     'App\\Http\\Controllers\\UserController' => $baseDir . '/app/Http/Controllers/UserController.php',
     'App\\Http\\Middleware\\CheckPermission' => $baseDir . '/app/Http/Middleware/CheckPermission.php',
+    'App\\Http\\Middleware\\EnsureTeamAccess' => $baseDir . '/app/Http/Middleware/EnsureTeamAccess.php',
     'App\\Http\\Middleware\\RoleMiddleware' => $baseDir . '/app/Http/Middleware/RoleMiddleware.php',
     'App\\Http\\Requests\\Auth\\LoginRequest' => $baseDir . '/app/Http/Requests/Auth/LoginRequest.php',
     'App\\Http\\Requests\\ProfileUpdateRequest' => $baseDir . '/app/Http/Requests/ProfileUpdateRequest.php',

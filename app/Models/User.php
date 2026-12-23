@@ -39,6 +39,7 @@ class User extends Authenticatable
     }
 
     protected $fillable = [
+        'office_id',
         'name',
         'email',
         'password',
@@ -47,17 +48,86 @@ class User extends Authenticatable
         'fcm_token',
     ];
 
+    public function office()
+    {
+        return $this->belongsTo(Office::class, 'office_id');
+    }
+
+    public function scopeForOffice($query, ?int $officeId = null)
+    {
+        if ($officeId === null && auth()->check()) {
+            $officeId = auth()->user()->effectiveOfficeId();
+        }
+
+        if ($officeId !== null) {
+            return $query->where($this->getTable() . '.office_id', $officeId);
+        }
+
+        return $query;
+    }
+
+    /**
+     * Check if user is Super Admin (global access across all offices).
+     */
+    public function isSuperAdmin(): bool
+    {
+        return $this->roles->contains('name', 'super-admin') || $this->role === 'super-admin';
+    }
+
+    /**
+     * Check if user is an Office Admin (full admin within their assigned office).
+     */
+    public function isOfficeAdmin(): bool
+    {
+        if ($this->isSuperAdmin()) {
+            return false;
+        }
+
+        return $this->roles->contains('name', 'office-admin')
+            || $this->role === 'office-admin'
+            || ($this->role === self::ROLE_ADMIN && $this->office_id !== null);
+    }
+
+    /**
+     * Resolve the active office ID for the user (null = Global / All Offices for Super Admin).
+     */
+    public function effectiveOfficeId(): ?int
+    {
+        if ($this->isSuperAdmin()) {
+            $sessionOfficeId = session('active_office_id');
+            return $sessionOfficeId ? (int) $sessionOfficeId : null;
+        }
+
+        return $this->office_id ? (int) $this->office_id : Office::defaultId();
+    }
+
+    /**
+     * Check if user is allowed to access a record belonging to the given office ID.
+     */
+    public function canAccessOffice(?int $officeId): bool
+    {
+        if ($this->isSuperAdmin()) {
+            return true;
+        }
+
+        if ($officeId === null) {
+            return false;
+        }
+
+        return (int) $this->effectiveOfficeId() === (int) $officeId;
+    }
+
     public function clients()
     {
         return $this->hasMany(Client::class, 'agent_id');
     }
 
     /**
-     * Check if user is Admin / Super Admin
+     * Check if user is Admin / Office Admin / Super Admin
      */
     public function isAdmin(): bool
     {
-        return $this->hasRole('super-admin') || $this->role === self::ROLE_ADMIN;
+        return $this->isSuperAdmin() || $this->isOfficeAdmin() || $this->role === self::ROLE_ADMIN;
     }
 
     /**

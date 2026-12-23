@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\Client;
+use App\Models\Office;
 use App\Models\Task;
 use Illuminate\Http\Request;
 
@@ -16,6 +18,7 @@ class TaskController extends Controller
         $isManagement = $user->isManagement() || $user->hasRole('business-analytics');
 
         $query = Task::with(['client', 'user'])
+            ->forOffice()
             ->when(!$isManagement, function($q) use ($user) {
                 return $q->where('user_id', $user->id);
             });
@@ -55,7 +58,7 @@ class TaskController extends Controller
         $user = auth()->user();
         $isManagement = $user->isManagement() || $user->hasRole('business-analytics');
 
-        $clients = \App\Models\Client::query()
+        $clients = Client::forOffice()
             ->when(!$isManagement, function($query) use ($user) {
                 return $query->where('agent_id', $user->id);
             })
@@ -80,7 +83,17 @@ class TaskController extends Controller
             'priority' => 'required|in:Low,Medium,High',
         ]);
 
+        $officeId = auth()->user()->effectiveOfficeId() ?? Office::defaultId();
+        if (!empty($validated['client_id'])) {
+            $client = Client::findOrFail($validated['client_id']);
+            if (!auth()->user()->canAccessOffice($client->office_id)) {
+                abort(403, 'Unauthorized access to client.');
+            }
+            $officeId = $client->office_id;
+        }
+
         $task = Task::create([
+            'office_id' => $officeId,
             'user_id' => auth()->id(),
             'title' => $validated['title'],
             'client_id' => $validated['client_id'],
@@ -99,6 +112,10 @@ class TaskController extends Controller
      */
     public function show(Task $task)
     {
+        if (!auth()->user()->canAccessOffice($task->office_id)) {
+            abort(403, 'Unauthorized access to task.');
+        }
+
         if (auth()->user()->isAgent() && $task->user_id !== auth()->id()) {
             abort(403, 'Unauthorized access to task.');
         }
@@ -111,6 +128,10 @@ class TaskController extends Controller
      */
     public function edit(Task $task)
     {
+        if (!auth()->user()->canAccessOffice($task->office_id)) {
+            abort(403, 'Unauthorized access to task.');
+        }
+
         if (auth()->user()->isAgent() && $task->user_id !== auth()->id()) {
             abort(403, 'Unauthorized access to task.');
         }
@@ -118,7 +139,7 @@ class TaskController extends Controller
         $user = auth()->user();
         $isManagement = $user->isManagement() || $user->hasRole('business-analytics');
 
-        $clients = \App\Models\Client::query()
+        $clients = Client::forOffice($task->office_id)
             ->when(!$isManagement, function($query) use ($user) {
                 return $query->where('agent_id', $user->id);
             })
@@ -133,6 +154,10 @@ class TaskController extends Controller
      */
     public function update(Request $request, Task $task)
     {
+        if (!auth()->user()->canAccessOffice($task->office_id)) {
+            abort(403, 'Unauthorized access to task.');
+        }
+
         if (auth()->user()->isAgent() && $task->user_id !== auth()->id()) {
             abort(403, 'Unauthorized access to task.');
         }
@@ -162,6 +187,10 @@ class TaskController extends Controller
      */
     public function destroy(Task $task)
     {
+        if (!auth()->user()->canAccessOffice($task->office_id)) {
+            abort(403, 'Unauthorized access to task.');
+        }
+
         if (auth()->user()->isAgent() && $task->user_id !== auth()->id()) {
             abort(403, 'Unauthorized access to task.');
         }

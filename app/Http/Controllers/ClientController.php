@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Client;
+use App\Models\Office;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -58,14 +59,16 @@ class ClientController extends Controller
             // Agents can only assign to themselves
             $agents = collect([$user]);
         } else {
-            // Admin, Manager and Team Lead can assign to any agent
-            $agents = User::whereIn('role', [
-                User::ROLE_ADMIN, 
-                User::ROLE_MANAGER, 
-                User::ROLE_TEAM_LEAD, 
-                User::ROLE_AGENT, 
-                User::ROLE_BEADER
-            ])->get();
+            // Admin, Manager and Team Lead can assign to any agent in the active office
+            $agents = User::forOffice()
+                ->whereIn('role', [
+                    User::ROLE_ADMIN,
+                    'office-admin',
+                    User::ROLE_MANAGER,
+                    User::ROLE_TEAM_LEAD,
+                    User::ROLE_AGENT,
+                    User::ROLE_BEADER
+                ])->get();
         }
         
         return view('clients.create', compact('statuses', 'agents', 'user'));
@@ -86,19 +89,25 @@ class ClientController extends Controller
             'status' => ['required', 'in:' . implode(',', array_keys(Client::getStatuses()))],
         ]);
 
-        // Check for duplicate phone or email
-        $existingClient = Client::where('phone', $request->phone)
-            ->orWhere(function($q) use ($request) {
-                $q->whereNotNull('email')->where('email', $request->email);
+        $targetOfficeId = $user->effectiveOfficeId() ?? Office::defaultId();
+
+        // Check for duplicate phone or email within the same office
+        $existingClient = Client::where('office_id', $targetOfficeId)
+            ->where(function ($q) use ($request) {
+                $q->where('phone', $request->phone)
+                    ->when($request->filled('email'), function ($sub) use ($request) {
+                        $sub->orWhere('email', $request->email);
+                    });
             })
             ->first();
 
         if ($existingClient) {
-            return back()->with('error', 'A client with this phone or email already exists.')->withInput();
+            return back()->with('error', 'A client with this phone or email already exists in this office.')->withInput();
         }
 
-        // Generate unique customer number
-        $customerNumber = 'CLT-' . strtoupper(uniqid());
+        // Generate atomic per-office customer number
+        $office = Office::findOrFail($targetOfficeId);
+        $customerNumber = $office->nextClientNumber();
 
         // Determine agent_id - always default to logged in user
         $agentId = $request->agent_id;
@@ -108,6 +117,7 @@ class ClientController extends Controller
         }
 
         Client::create([
+            'office_id' => $targetOfficeId,
             'customer_number' => $customerNumber,
             'full_name' => $request->full_name,
             'phone' => $request->phone,
@@ -129,6 +139,10 @@ class ClientController extends Controller
      */
     public function show(Client $client)
     {
+        if (!Auth::user()->canAccessOffice($client->office_id)) {
+            abort(403, 'Unauthorized access to client.');
+        }
+
         if (Auth::user()->isAgent() && $client->agent_id !== Auth::id()) {
             abort(403, 'Unauthorized access to client.');
         }
@@ -143,6 +157,10 @@ class ClientController extends Controller
      */
     public function edit(Client $client)
     {
+        if (!Auth::user()->canAccessOffice($client->office_id)) {
+            abort(403, 'Unauthorized access to client.');
+        }
+
         if (Auth::user()->isAgent() && $client->agent_id !== Auth::id()) {
             abort(403, 'Unauthorized access to client.');
         }
@@ -155,14 +173,16 @@ class ClientController extends Controller
             // Agents can only assign to themselves
             $agents = collect([$user]);
         } else {
-            // Admin, Manager and Team Lead can assign to any agent
-            $agents = User::whereIn('role', [
-                User::ROLE_ADMIN, 
-                User::ROLE_MANAGER, 
-                User::ROLE_TEAM_LEAD, 
-                User::ROLE_AGENT, 
-                User::ROLE_BEADER
-            ])->get();
+            // Admin, Manager and Team Lead can assign to any agent in the client's office
+            $agents = User::forOffice($client->office_id)
+                ->whereIn('role', [
+                    User::ROLE_ADMIN,
+                    'office-admin',
+                    User::ROLE_MANAGER,
+                    User::ROLE_TEAM_LEAD,
+                    User::ROLE_AGENT,
+                    User::ROLE_BEADER
+                ])->get();
         }
         
         return view('clients.edit', compact('client', 'statuses', 'agents'));
@@ -173,6 +193,10 @@ class ClientController extends Controller
      */
     public function update(Request $request, Client $client)
     {
+        if (!Auth::user()->canAccessOffice($client->office_id)) {
+            abort(403, 'Unauthorized access to client.');
+        }
+
         if (Auth::user()->isAgent() && $client->agent_id !== Auth::id()) {
             abort(403, 'Unauthorized access to client.');
         }
@@ -185,13 +209,14 @@ class ClientController extends Controller
             'status' => ['required', 'in:' . implode(',', array_keys(Client::getStatuses()))],
         ]);
 
-        // Check for duplicate phone or email (excluding current client)
-        $existingClient = Client::where('phone', $request->phone)
+        // Check for duplicate phone within the same office (excluding current client)
+        $existingClient = Client::where('office_id', $client->office_id)
+            ->where('phone', $request->phone)
             ->where('id', '!=', $client->id)
             ->first();
 
         if ($existingClient) {
-            return back()->with('error', 'A client with this phone already exists.')->withInput();
+            return back()->with('error', 'A client with this phone already exists in this office.')->withInput();
         }
 
         // Determine agent_id - always default to current user if not provided
@@ -220,6 +245,10 @@ class ClientController extends Controller
      */
     public function destroy(Client $client)
     {
+        if (!Auth::user()->canAccessOffice($client->office_id)) {
+            abort(403, 'Unauthorized access to client.');
+        }
+
         if (Auth::user()->isAgent() && $client->agent_id !== Auth::id()) {
             abort(403, 'Unauthorized access to client.');
         }
@@ -265,6 +294,7 @@ class ClientController extends Controller
         $validDateTo = preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateTo) ? $dateTo : null;
 
         return Client::with(['agent', 'creator'])
+            ->forOffice()
             ->when($filter === 'deleted' && $isManagement, function ($query) {
                 return $query->onlyTrashed();
             })
@@ -306,11 +336,13 @@ class ClientController extends Controller
     protected function getAssignableFilterUsers()
     {
         $assignedIds = Client::withTrashed()
+            ->forOffice()
             ->whereNotNull('agent_id')
             ->distinct()
             ->pluck('agent_id');
 
-        return User::where(function ($query) use ($assignedIds) {
+        return User::forOffice()
+            ->where(function ($query) use ($assignedIds) {
                 $query->where('is_development_team', false);
                 if ($assignedIds->isNotEmpty()) {
                     $query->orWhereIn('id', $assignedIds);
@@ -331,6 +363,9 @@ class ClientController extends Controller
         }
 
         $client = Client::onlyTrashed()->findOrFail($id);
+        if (!$user->canAccessOffice($client->office_id)) {
+            abort(403, 'Unauthorized access to client.');
+        }
         $client->restore();
 
         return redirect()->route('clients.index')->with('success', 'Client restored successfully.');
@@ -347,6 +382,9 @@ class ClientController extends Controller
         }
 
         $client = Client::onlyTrashed()->findOrFail($id);
+        if (!$user->canAccessOffice($client->office_id)) {
+            abort(403, 'Unauthorized access to client.');
+        }
         $client->forceDelete();
 
         return redirect()->route('clients.index')->with('success', 'Client permanently deleted successfully.');

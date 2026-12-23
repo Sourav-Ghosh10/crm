@@ -9,7 +9,7 @@ Broadcast::channel('App.Models.User.{id}', function ($user, $id) {
 Broadcast::channel('project.{projectId}', function ($user, $projectId) {
     $project = \App\Models\Project::with('assignees')->find($projectId);
     
-    if (!$project) {
+    if (!$project || !$user->canAccessOffice($project->office_id)) {
         return false;
     }
 
@@ -20,6 +20,11 @@ Broadcast::channel('project.{projectId}', function ($user, $projectId) {
 });
 
 Broadcast::channel('chat-room.{roomId}', function ($user, $roomId) {
+    $room = \App\Models\ChatRoom::find($roomId);
+    if (!$room || !$user->canAccessOffice($room->office_id)) {
+        return false;
+    }
+
     return \App\Models\ChatRoomMember::where('chat_room_id', $roomId)
         ->where('user_id', $user->id)
         ->exists();

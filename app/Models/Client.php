@@ -5,14 +5,16 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use App\Traits\Auditable;
+use App\Traits\BelongsToOffice;
 
 class Client extends Model
 {
-    use SoftDeletes, Auditable;
+    use SoftDeletes, Auditable, BelongsToOffice;
     
     protected $appends = ['status_color'];
 
     protected $fillable = [
+        'office_id',
         'customer_number',
         'full_name',
         'phone',

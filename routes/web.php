@@ -124,6 +124,12 @@ Route::middleware('auth')->group(function () {
         Route::post('/clients/{client}/call-logs', [CallLogController::class, 'store'])->name('clients.call-logs.store');
     });
 
+    // Offices Management & Context Switcher - Super Admin only
+    Route::middleware('super-admin')->group(function () {
+        Route::post('/offices/switch', [\App\Http\Controllers\OfficeController::class, 'switchOffice'])->name('offices.switch');
+        Route::resource('offices', \App\Http\Controllers\OfficeController::class)->except(['show']);
+    });
+
     // User Management - Admin, Manager, and Project Manager
     Route::middleware('role:Admin|Manager|project-manager')->group(function () {
         Route::get('/users', [\App\Http\Controllers\UserController::class, 'index'])->name('users.index');

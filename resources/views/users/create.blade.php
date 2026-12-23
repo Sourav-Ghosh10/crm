@@ -50,6 +50,24 @@
                     @enderror
                 </div>
 
+                @if(auth()->user()->isSuperAdmin() && $offices->isNotEmpty())
+                <!-- Office -->
+                <div class="mb-6">
+                    <label for="office_id" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Office</label>
+                    <select name="office_id" id="office_id"
+                        class="w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-700 border-0 rounded-xl text-sm text-gray-700 dark:text-gray-300 focus:ring-2 focus:ring-indigo-500">
+                        @foreach($offices as $office)
+                            <option value="{{ $office->id }}" {{ old('office_id', session('active_office_id')) == $office->id ? 'selected' : '' }}>
+                                {{ $office->code }} — {{ $office->name }}
+                            </option>
+                        @endforeach
+                    </select>
+                    @error('office_id')
+                        <p class="mt-2 text-sm text-red-600 dark:text-red-400">{{ $message }}</p>
+                    @enderror
+                </div>
+                @endif
+
                 <!-- Development Team Option -->
                 <div class="mb-6">
                     <label class="flex items-start gap-3 p-4 bg-gray-50/80 dark:bg-slate-700/50 rounded-xl border border-gray-200/80 dark:border-slate-600 cursor-pointer hover:bg-gray-100/80 dark:hover:bg-slate-700 transition group">
